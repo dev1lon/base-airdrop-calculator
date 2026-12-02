@@ -10,8 +10,8 @@ import { CriteriaList } from "@/components/CriteriaList";
 import { ShareSection } from "@/components/ShareSection";
 import { ValuationInputs } from "@/components/ValuationInputs";
 import { checkAddress } from "@/lib/check";
-import { RUGPULLRUN_URL, SNAKE_GAME_URL } from "@/lib/links";
-import { RugPullRunIcon, SnakeGameIcon } from "@/components/PartnerIcons";
+import { SNAKE_GAME_URL } from "@/lib/links";
+import { SnakeGameIcon } from "@/components/PartnerIcons";
 import {
   ARB_AIRDROP_PCT,
   DEFAULT_AIRDROP_PCT,
@@ -152,15 +152,6 @@ export default function Page() {
             >
               <SnakeGameIcon className="h-5 w-5" />
               Snake Game
-            </a>
-            <a
-              href={RUGPULLRUN_URL}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 whitespace-nowrap text-base-text hover:text-base-blue transition-colors font-mono"
-            >
-              <RugPullRunIcon className="h-5 w-5" />
-              RugPullRun
             </a>
             <span>
               Created by{" "}
