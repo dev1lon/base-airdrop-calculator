@@ -48,8 +48,7 @@ function tweetText(userUsd: number): string {
       : "https://base-airdrop-calculator.onrender.com";
   return (
     `my $BASE airdrop estimate:  ${usd} 👀\n\n` +
-    `check yours → ${url}\n\n` +
-    `via @devilonnn`
+    `check yours → ${url}`
   );
 }
 
