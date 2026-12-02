@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { useActiveAccount } from "thirdweb/react";
+import { useWallet } from "@/components/Providers";
 import { Header } from "@/components/Header";
 import { TopNotice } from "@/components/TopNotice";
 import { AddressInput } from "@/components/AddressInput";
@@ -33,7 +33,7 @@ export default function Page() {
   const [airdropPct, setAirdropPct] = useState<number>(DEFAULT_AIRDROP_PCT);
   const [totalSupply, setTotalSupply] = useState<number>(DEFAULT_SUPPLY);
 
-  const account = useActiveAccount();
+  const { address: connectedAddress } = useWallet();
 
   const baseTokens = score?.baseTokens ?? 0;
   const safeSupply = totalSupply > 0 ? totalSupply : 1;
@@ -80,7 +80,7 @@ export default function Page() {
         <AddressInput
           onSubmit={handleCheck}
           loading={loading}
-          value={account?.address}
+          value={connectedAddress ?? undefined}
         />
         {error && <p className="mt-3 text-sm text-base-red font-mono">{error}</p>}
       </div>

@@ -2,22 +2,10 @@
 
 import { useRef, useState } from "react";
 import { toBlob } from "html-to-image";
-import { prepareContractCall } from "thirdweb";
-import {
-  useActiveAccount,
-  useConnectModal,
-  useSendTransaction,
-} from "thirdweb/react";
 import { buildCardMetadataUri } from "@/lib/storage";
 import { ShareCard } from "./ShareCard";
-import {
-  cardChain,
-  cardContract,
-  MINT_PRICE_ETH,
-  MINT_PRICE_WEI,
-  thirdwebClient,
-  wallets,
-} from "@/lib/mint";
+import { useWallet } from "./Providers";
+import { mintCards, MINT_PRICE_ETH } from "@/lib/mint";
 
 type Props = {
   scaledTokens: number;
@@ -34,7 +22,7 @@ function fmtUsd(n: number): string {
   return `$${n.toFixed(2)}`;
 }
 
-// thirdweb/wallet errors are often plain objects, not Error instances, so
+// Wallet/RPC errors are often plain objects, not Error instances, so
 // String(e) yields "[object Object]". Dig out a human-readable message.
 function errorMessage(e: unknown): string {
   if (e instanceof Error) return e.message;
@@ -73,9 +61,7 @@ export function ShareSection(props: Props) {
   const [mintMsg, setMintMsg] = useState<string | null>(null);
   const [mintOk, setMintOk] = useState(false);
 
-  const account = useActiveAccount();
-  const { connect } = useConnectModal();
-  const { mutateAsync: sendTransaction } = useSendTransaction();
+  const { address: walletAddress, provider, connect } = useWallet();
 
   function handleShare() {
     const intent = `https://x.com/intent/post?text=${encodeURIComponent(tweetText(props.userUsd))}`;
@@ -142,33 +128,34 @@ export function ShareSection(props: Props) {
     setMintOk(false);
     setMinting(true);
     try {
-      // Connect a wallet if needed (opens the wallet picker; auto in Base app).
-      if (!account) {
-        await connect({ client: thirdwebClient, wallets, chain: cardChain });
-      }
+      // Connect a wallet if needed (opens the wallet picker; one-click if a
+      // single wallet is present, e.g. inside the Base app).
+      const session =
+        walletAddress && provider
+          ? { address: walletAddress, provider }
+          : await connect();
+      if (!session) return;
 
       // 1. Build self-contained on-chain SVG metadata URI (no external storage
       //    or quota limits).
       const metadataUri = buildCardMetadataUri(props);
 
-      // 2. Mint `qty` copies in one transaction.
+      // 2. Mint `qty` copies in one transaction directly via the user's wallet.
       setMintMsg("Confirm in your wallet…");
-      const tx = prepareContractCall({
-        contract: cardContract,
-        method:
-          "function mintBatch(string uri, uint256 quantity) payable returns (uint256)",
-        params: [metadataUri, BigInt(qty)],
-        value: MINT_PRICE_WEI * BigInt(qty),
+      const hash = await mintCards({
+        provider: session.provider,
+        account: session.address,
+        metadataUri,
+        quantity: qty,
       });
-      const result = await sendTransaction(tx);
 
       setMintOk(true);
       setMintMsg(
-        `Minted ${qty} card${qty === 1 ? "" : "s"}! tx ${result.transactionHash.slice(0, 10)}…`
+        `Minted ${qty} card${qty === 1 ? "" : "s"}! tx ${hash.slice(0, 10)}…`
       );
     } catch (e) {
       const msg = errorMessage(e);
-      const cancelled = /reject|denied|user cancel|closed modal/i.test(msg);
+      const cancelled = /reject|denied|user cancel|closed modal|4001/i.test(msg);
       setMintMsg(cancelled ? "Cancelled." : `Failed: ${msg.slice(0, 160)}`);
       if (!cancelled) console.error("[ShareSection] mint failed:", e);
     } finally {
