@@ -116,7 +116,7 @@ export function buildCardSvg(card: CardInput): string {
     `<text x="28" y="180" font-size="${usdSize}" font-weight="600" letter-spacing="-2" fill="#15a36e">${escapeXml(usd)}</text>` +
     `<text x="68" y="254" font-size="14" fill="#0a0b0e">${escapeXml(tokens)}</text>` +
     `<text x="${scCx}" y="253" text-anchor="middle">${escapeXml(score)}</text>` +
-    `<text x="300" y="296" text-anchor="middle" font-size="11" opacity=".8">https://base-airdrop-calculator.vercel.app/</text>` +
+    `<text x="300" y="296" text-anchor="middle" font-size="11" opacity=".8">base-airdrop-calculator.vercel.app</text>` +
     `</g>` +
     `</svg>`
   );

@@ -82,7 +82,7 @@ export const ShareCard = forwardRef<HTMLDivElement, Props>(function ShareCard(
           </span>
         </div>
         <div className="mt-1.5 sm:mt-2 text-center text-[9px] sm:text-xs font-mono text-base-mute/80">
-          https://base-airdrop-calculator.vercel.app/
+          base-airdrop-calculator.vercel.app
         </div>
       </div>
     </div>
