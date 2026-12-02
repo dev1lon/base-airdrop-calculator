@@ -56,6 +56,8 @@ function tweetText(userUsd: number): string {
 export function ShareSection(props: Props) {
   const cardRef = useRef<HTMLDivElement | null>(null);
   const [copied, setCopied] = useState(false);
+  const [downloaded, setDownloaded] = useState(false);
+  const [downloading, setDownloading] = useState(false);
   const [qty, setQty] = useState(1);
   const [minting, setMinting] = useState(false);
   const [mintMsg, setMintMsg] = useState<string | null>(null);
@@ -81,6 +83,32 @@ export function ShareSection(props: Props) {
   function flashCopied() {
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
+  }
+
+  function flashDownloaded() {
+    setDownloaded(true);
+    setTimeout(() => setDownloaded(false), 2000);
+  }
+
+  async function handleDownload() {
+    if (downloading || !cardRef.current) return;
+    setDownloading(true);
+    try {
+      const blob = await renderBlob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "base-airdrop-card.png";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      flashDownloaded();
+    } catch (e) {
+      console.error("[ShareSection] download failed:", e);
+    } finally {
+      setDownloading(false);
+    }
   }
 
   async function handleCopy() {
@@ -173,14 +201,14 @@ export function ShareSection(props: Props) {
 
       <ShareCard ref={cardRef} {...props} />
 
-      <div className="mt-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+      <div className="mt-4 flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2.5">
         {/* Mint + quantity — left */}
         <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={handleMint}
             disabled={minting}
-            className="flex-1 sm:flex-initial sm:min-w-[6.5rem] inline-flex items-center justify-center bg-base-blue hover:bg-base-blueHover disabled:opacity-60 text-white text-sm font-semibold rounded-full px-6 py-2.5 transition-colors"
+            className="flex-1 sm:flex-initial sm:min-w-[5.5rem] inline-flex items-center justify-center bg-base-blue hover:bg-base-blueHover disabled:opacity-60 text-white text-sm font-semibold rounded-full px-5 py-2.5 transition-colors whitespace-nowrap"
           >
             {minting ? "Minting…" : "Mint"}
           </button>
@@ -190,7 +218,7 @@ export function ShareSection(props: Props) {
               value={qty}
               onChange={(e) => setQty(Number(e.target.value))}
               disabled={minting}
-              className="appearance-none bg-base-panel hover:bg-base-panelStrong disabled:opacity-60 border border-base-border rounded-full pl-4 pr-9 py-2.5 text-sm font-semibold text-base-text text-center cursor-pointer transition-colors"
+              className="appearance-none bg-base-panel hover:bg-base-panelStrong disabled:opacity-60 border border-base-border rounded-full pl-3.5 pr-8 py-2.5 text-sm font-semibold text-base-text text-center cursor-pointer transition-colors"
             >
               {/* Capped at 5 so mintBatch with an on-chain SVG tokenURI stays
                   safely under Base's 16.77M per-tx gas cap. */}
@@ -200,18 +228,18 @@ export function ShareSection(props: Props) {
                 </option>
               ))}
             </select>
-            <span className="pointer-events-none absolute right-3.5 top-1/2 -translate-y-1/2 text-[9px] text-base-mute">
+            <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[9px] text-base-mute">
               ▼
             </span>
           </div>
         </div>
 
-        {/* Share + Copy — paired equal row on mobile, spread out on desktop */}
-        <div className="flex gap-3 sm:contents">
+        {/* Share + Copy + Download */}
+        <div className="flex flex-wrap gap-2 sm:ml-auto">
           <button
             type="button"
             onClick={handleShare}
-            className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 bg-base-text hover:bg-black text-white text-sm font-semibold rounded-full px-5 py-2.5 transition-colors"
+            className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 bg-base-text hover:bg-black text-white text-sm font-semibold rounded-full px-4 py-2.5 transition-colors whitespace-nowrap"
           >
             Share on X
             <span aria-hidden>→</span>
@@ -219,9 +247,17 @@ export function ShareSection(props: Props) {
           <button
             type="button"
             onClick={handleCopy}
-            className="flex-1 sm:flex-initial sm:min-w-[8rem] inline-flex items-center justify-center gap-2 bg-base-panel hover:bg-base-panelStrong text-base-text text-sm font-semibold rounded-full px-5 py-2.5 border border-base-border transition-colors"
+            className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 bg-base-panel hover:bg-base-panelStrong text-base-text text-sm font-semibold rounded-full px-4 py-2.5 border border-base-border transition-colors whitespace-nowrap"
           >
             {copied ? "Copied!" : "Copy image"}
+          </button>
+          <button
+            type="button"
+            onClick={handleDownload}
+            disabled={downloading}
+            className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 bg-base-panel hover:bg-base-panelStrong disabled:opacity-60 text-base-text text-sm font-semibold rounded-full px-4 py-2.5 border border-base-border transition-colors whitespace-nowrap"
+          >
+            {downloaded ? "Saved!" : "Download"}
           </button>
         </div>
       </div>

@@ -81,8 +81,8 @@ export const ShareCard = forwardRef<HTMLDivElement, Props>(function ShareCard(
             Score {finalPoints} / {maxPoints}
           </span>
         </div>
-        <div className="mt-1.5 sm:mt-2 text-center text-[9px] sm:text-xs text-base-mute/80">
-          Created by <span className="font-mono">@devilonnn</span>
+        <div className="mt-1.5 sm:mt-2 text-center text-[9px] sm:text-xs font-mono text-base-mute/80">
+          https://base-airdrop-calculator.vercel.app/
         </div>
       </div>
     </div>
