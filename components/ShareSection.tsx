@@ -8,7 +8,7 @@ import {
   useConnectModal,
   useSendTransaction,
 } from "thirdweb/react";
-import { uploadCard } from "@/lib/storage";
+import { buildCardMetadataUri } from "@/lib/storage";
 import { ShareCard } from "./ShareCard";
 import {
   cardChain,
@@ -147,27 +147,11 @@ export function ShareSection(props: Props) {
         await connect({ client: thirdwebClient, wallets, chain: cardChain });
       }
 
-      // 1. Snapshot the card to PNG.
-      setMintMsg("Preparing image…");
-      const blob = await renderBlob();
+      // 1. Build self-contained on-chain SVG metadata URI (no external storage
+      //    or quota limits).
+      const metadataUri = buildCardMetadataUri(props);
 
-      // 2. Upload image + metadata (IPFS, with a Supabase fallback when the
-      //    IPFS storage quota is exhausted).
-      setMintMsg("Uploading card…");
-      const { metadataUri } = await uploadCard(blob, (imageUri) => ({
-        name: "BASE Airdrop Card",
-        description:
-          "My $BASE airdrop estimate from the BASE Airdrop Calculator.",
-        image: imageUri,
-        attributes: [
-          { trait_type: "Score", value: props.finalPoints },
-          { trait_type: "Max Score", value: props.maxPoints },
-          { trait_type: "Estimated USD", value: Math.round(props.userUsd) },
-          { trait_type: "Tokens", value: props.scaledTokens },
-        ],
-      }));
-
-      // 3. Mint `qty` copies in one transaction.
+      // 2. Mint `qty` copies in one transaction.
       setMintMsg("Confirm in your wallet…");
       const tx = prepareContractCall({
         contract: cardContract,
@@ -221,7 +205,9 @@ export function ShareSection(props: Props) {
               disabled={minting}
               className="appearance-none bg-base-panel hover:bg-base-panelStrong disabled:opacity-60 border border-base-border rounded-full pl-4 pr-9 py-2.5 text-sm font-semibold text-base-text text-center cursor-pointer transition-colors"
             >
-              {Array.from({ length: 10 }, (_, i) => i + 1).map((n) => (
+              {/* Capped at 5 so mintBatch with an on-chain SVG tokenURI stays
+                  safely under Base's 16.77M per-tx gas cap. */}
+              {Array.from({ length: 5 }, (_, i) => i + 1).map((n) => (
                 <option key={n} value={n}>
                   {n}
                 </option>
