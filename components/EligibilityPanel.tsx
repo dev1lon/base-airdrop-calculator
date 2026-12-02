@@ -63,7 +63,7 @@ export function EligibilityPanel({ address, resolvedFromName, score, scaledToken
     : null;
 
   return (
-    <div className={PANEL_HEIGHT}>
+    <div>
       <h1 className="text-4xl sm:text-5xl font-light leading-[1.05]">
         {eligible ? (
           <>You&rsquo;re<br />Eligible!</>
@@ -102,7 +102,7 @@ export function EligibilityPanel({ address, resolvedFromName, score, scaledToken
           </p>
           <div className="mt-6 inline-flex items-center gap-1.5 bg-base-panel border border-base-border rounded-full px-3 py-1 text-xs text-base-mute">
             <span className="w-1.5 h-1.5 rounded-full bg-base-red" />
-            <span className="font-mono">Score {score.finalPoints} / 15</span>
+            <span className="font-mono">Score {score.finalPoints} / {score.maxPoints}</span>
           </div>
           {addrLabel && (
             <p className="text-xs text-base-mute mt-4 font-mono">{addrLabel}</p>

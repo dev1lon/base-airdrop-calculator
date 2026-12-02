@@ -6,6 +6,7 @@ import {
   type Hash,
 } from "viem";
 import { base } from "viem/chains";
+import { baseClient } from "./basenames";
 
 export type { EIP1193Provider };
 
@@ -24,12 +25,56 @@ export const CARD_CONTRACT_ABI = [
     ],
     outputs: [{ name: "firstId", type: "uint256" }],
   },
+  {
+    name: "mintPrice",
+    type: "function",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "uint256" }],
+  },
+  {
+    name: "nextTokenId",
+    type: "function",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "uint256" }],
+  },
 ] as const;
 
-// 0.0016 ETH per card. Must stay in sync with the contract's on-chain
-// `mintPrice` — a lower value here reverts as "Insufficient payment".
-export const MINT_PRICE_WEI = 1_600_000_000_000_000n;
-export const MINT_PRICE_ETH = 0.0016;
+// Default fallback matching the contract's current on-chain `mintPrice`
+// (0.0006 ETH ≈ $1). The UI also reads `mintPrice()` live from the contract so
+// future `setMintPrice()` changes take effect automatically without a redeploy.
+export const MINT_PRICE_WEI = 600_000_000_000_000n;
+export const MINT_PRICE_ETH = 0.0006;
+
+export type MintContractStats = {
+  mintPriceWei: bigint;
+  totalMinted: number;
+};
+
+export async function getMintContractStats(): Promise<MintContractStats | null> {
+  try {
+    const [mintPriceWei, nextTokenId] = await Promise.all([
+      baseClient.readContract({
+        address: CARD_CONTRACT_ADDRESS,
+        abi: CARD_CONTRACT_ABI,
+        functionName: "mintPrice",
+      }),
+      baseClient.readContract({
+        address: CARD_CONTRACT_ADDRESS,
+        abi: CARD_CONTRACT_ABI,
+        functionName: "nextTokenId",
+      }),
+    ]);
+    return {
+      mintPriceWei,
+      totalMinted: Number(nextTokenId),
+    };
+  } catch (e) {
+    console.warn("[mint] Failed to read contract stats:", e);
+    return null;
+  }
+}
 
 const BASE_CHAIN_HEX = `0x${base.id.toString(16)}`; // 0x2105
 
@@ -76,8 +121,15 @@ export async function mintCards(params: {
   account: Address;
   metadataUri: string;
   quantity: number;
+  unitPriceWei?: bigint;
 }): Promise<Hash> {
-  const { provider, account, metadataUri, quantity } = params;
+  const {
+    provider,
+    account,
+    metadataUri,
+    quantity,
+    unitPriceWei = MINT_PRICE_WEI,
+  } = params;
   await ensureBaseChain(provider);
 
   const walletClient = createWalletClient({
@@ -91,6 +143,6 @@ export async function mintCards(params: {
     abi: CARD_CONTRACT_ABI,
     functionName: "mintBatch",
     args: [metadataUri, BigInt(quantity)],
-    value: MINT_PRICE_WEI * BigInt(quantity),
+    value: unitPriceWei * BigInt(quantity),
   });
 }

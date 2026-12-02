@@ -100,7 +100,23 @@ export default function Page() {
             />
           </div>
 
-          <div className="mt-10">
+          {score && address && (
+            <div className="mt-7">
+              <ShareSection
+                scaledTokens={scaledTokens}
+                userUsd={userUsd}
+                finalPoints={score.finalPoints}
+                maxPoints={score.maxPoints}
+                address={address}
+                resolvedFromName={resolvedFromName}
+                baseName={stats?.baseName ?? null}
+                ethPriceUsd={stats?.ethPriceUsd ?? 0}
+                eligible={score.eligible}
+              />
+            </div>
+          )}
+
+          <div className="mt-7">
             <ValuationInputs
               fdv={fdv}
               setFdv={setFdv}
@@ -110,20 +126,6 @@ export default function Page() {
               setTotalSupply={setTotalSupply}
             />
           </div>
-
-          {score && score.eligible && address && (
-            <div className="mt-10">
-              <ShareSection
-                scaledTokens={scaledTokens}
-                userUsd={userUsd}
-                finalPoints={score.finalPoints}
-                maxPoints={score.maxPoints}
-                address={address}
-                resolvedFromName={resolvedFromName}
-                baseName={stats?.baseName ?? null}
-              />
-            </div>
-          )}
         </div>
 
         <div

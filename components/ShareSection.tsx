@@ -1,11 +1,19 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { toBlob } from "html-to-image";
-import { buildCardMetadataUri } from "@/lib/storage";
+import {
+  buildCardMetadataUri,
+  fmtCardUsd,
+  getCardTier,
+} from "@/lib/storage";
 import { ShareCard } from "./ShareCard";
 import { useWallet } from "./Providers";
-import { mintCards, MINT_PRICE_ETH } from "@/lib/mint";
+import {
+  getMintContractStats,
+  mintCards,
+  MINT_PRICE_WEI,
+} from "@/lib/mint";
 
 type Props = {
   scaledTokens: number;
@@ -15,12 +23,11 @@ type Props = {
   address: string;
   resolvedFromName: string | null;
   baseName: string | null;
+  ethPriceUsd: number;
+  eligible: boolean;
 };
 
-function fmtUsd(n: number): string {
-  if (n >= 1000) return `$${Math.round(n).toLocaleString("en-US")}`;
-  return `$${n.toFixed(2)}`;
-}
+const QTY_OPTIONS = [1, 2, 3, 5] as const;
 
 // Wallet/RPC errors are often plain objects, not Error instances, so
 // String(e) yields "[object Object]". Dig out a human-readable message.
@@ -40,16 +47,26 @@ function errorMessage(e: unknown): string {
   return String(e);
 }
 
-function tweetText(userUsd: number): string {
-  const usd = fmtUsd(userUsd);
+function formatEth(wei: bigint): string {
+  const eth = Number(wei) / 1e18;
+  if (eth === 0) return "0";
+  return eth.toFixed(4).replace(/\.?0+$/, "");
+}
+
+function tweetText(
+  userUsd: number,
+  finalPoints: number,
+  maxPoints: number,
+  eligible: boolean
+): string {
   const url =
     typeof window !== "undefined" && window.location?.origin
       ? window.location.origin
-      : "https://base-airdrop-calculator.onrender.com";
-  return (
-    `my $BASE airdrop estimate:  ${usd} 👀\n\n` +
-    `check yours → ${url}`
-  );
+      : "https://base-airdrop-calculator.vercel.app";
+  const headline = eligible
+    ? `my $BASE airdrop estimate: ${fmtCardUsd(userUsd)} 👀`
+    : `my $BASE airdrop score: ${finalPoints}/${maxPoints} 👀`;
+  return `${headline}\n\ncheck yours → ${url}`;
 }
 
 export function ShareSection(props: Props) {
@@ -57,15 +74,37 @@ export function ShareSection(props: Props) {
   const [copied, setCopied] = useState(false);
   const [downloaded, setDownloaded] = useState(false);
   const [downloading, setDownloading] = useState(false);
-  const [qty, setQty] = useState(1);
+  const [qty, setQty] = useState<number>(1);
   const [minting, setMinting] = useState(false);
   const [mintMsg, setMintMsg] = useState<string | null>(null);
+  const [mintTxHash, setMintTxHash] = useState<string | null>(null);
   const [mintOk, setMintOk] = useState(false);
+
+  // Live on-chain contract stats (price + minted count).
+  const [unitPriceWei, setUnitPriceWei] = useState<bigint>(MINT_PRICE_WEI);
+  const [totalMinted, setTotalMinted] = useState<number | null>(null);
 
   const { address: walletAddress, provider, connect } = useWallet();
 
+  useEffect(() => {
+    let cancelled = false;
+    void getMintContractStats().then((stats) => {
+      if (cancelled || !stats) return;
+      setUnitPriceWei(stats.mintPriceWei);
+      setTotalMinted(stats.totalMinted);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const tier = getCardTier(props.finalPoints);
+  const nextEdition = totalMinted !== null ? totalMinted + 1 : null;
+
   function handleShare() {
-    const intent = `https://x.com/intent/post?text=${encodeURIComponent(tweetText(props.userUsd))}`;
+    const intent = `https://x.com/intent/post?text=${encodeURIComponent(
+      tweetText(props.userUsd, props.finalPoints, props.maxPoints, props.eligible)
+    )}`;
     window.open(intent, "_blank", "noopener,noreferrer");
   }
 
@@ -73,7 +112,7 @@ export function ShareSection(props: Props) {
     const blob = await toBlob(cardRef.current!, {
       cacheBust: true,
       pixelRatio: 2,
-      backgroundColor: "#FFFFFF",
+      backgroundColor: tier.bgFrom,
     });
     if (!blob) throw new Error("Could not render card");
     return blob;
@@ -112,9 +151,6 @@ export function ShareSection(props: Props) {
 
   async function handleCopy() {
     if (copied || !cardRef.current) return;
-    // Desktop path: copy the PNG to the clipboard. Safari/mobile lose the user
-    // gesture across the async render, so the ClipboardItem is given a Promise
-    // (created synchronously) which preserves activation where supported.
     try {
       if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
         await navigator.clipboard.write([
@@ -125,8 +161,6 @@ export function ShareSection(props: Props) {
       }
       throw new Error("clipboard unsupported");
     } catch {
-      // Mobile / in-app browsers (Base app) can't copy images — fall back to
-      // the native share sheet (save / send / copy), else a download.
       try {
         const blob = await renderBlob();
         const file = new File([blob], "base-airdrop-card.png", {
@@ -139,8 +173,10 @@ export function ShareSection(props: Props) {
           const a = document.createElement("a");
           a.href = url;
           a.download = "base-airdrop-card.png";
+          document.body.appendChild(a);
           a.click();
-          URL.revokeObjectURL(url);
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
         }
         flashCopied();
       } catch (e) {
@@ -152,34 +188,34 @@ export function ShareSection(props: Props) {
   async function handleMint() {
     if (minting || !cardRef.current) return;
     setMintMsg(null);
+    setMintTxHash(null);
     setMintOk(false);
     setMinting(true);
     try {
-      // Connect a wallet if needed (opens the wallet picker; one-click if a
-      // single wallet is present, e.g. inside the Base app).
       const session =
         walletAddress && provider
           ? { address: walletAddress, provider }
           : await connect();
       if (!session) return;
 
-      // 1. Build self-contained on-chain SVG metadata URI (no external storage
-      //    or quota limits).
-      const metadataUri = buildCardMetadataUri(props);
+      const metadataUri = buildCardMetadataUri({
+        ...props,
+        edition: nextEdition,
+      });
 
-      // 2. Mint `qty` copies in one transaction directly via the user's wallet.
       setMintMsg("Confirm in your wallet…");
       const hash = await mintCards({
         provider: session.provider,
         account: session.address,
         metadataUri,
         quantity: qty,
+        unitPriceWei,
       });
 
       setMintOk(true);
-      setMintMsg(
-        `Minted ${qty} card${qty === 1 ? "" : "s"}! tx ${hash.slice(0, 10)}…`
-      );
+      setMintTxHash(hash);
+      setMintMsg(`Minted ${qty} card${qty === 1 ? "" : "s"} on Base!`);
+      setTotalMinted((prev) => (prev !== null ? prev + qty : qty));
     } catch (e) {
       const msg = errorMessage(e);
       const cancelled = /reject|denied|user cancel|closed modal|4001/i.test(msg);
@@ -190,86 +226,131 @@ export function ShareSection(props: Props) {
     }
   }
 
-  const totalEth = (MINT_PRICE_ETH * qty).toFixed(4);
+  const totalWei = unitPriceWei * BigInt(qty);
+  const totalEthStr = formatEth(totalWei);
+  const totalUsd =
+    props.ethPriceUsd > 0 ? (Number(totalWei) / 1e18) * props.ethPriceUsd : 0;
+  const usdLabel =
+    totalUsd > 0
+      ? totalUsd < 10
+        ? `~$${totalUsd.toFixed(2)}`
+        : `~$${Math.round(totalUsd)}`
+      : null;
 
   return (
     <div>
-      <p className="uppercase text-xs tracking-widest text-base-mute mb-3">
-        Share your result
-      </p>
+      {/* Header row with live minted social proof */}
+      <div className="flex items-center justify-between gap-2 mb-3">
+        <p className="uppercase text-xs tracking-widest text-base-mute">
+          Your On-Chain Score Card
+        </p>
+        {totalMinted !== null && totalMinted > 0 && (
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-base-blueLight px-2.5 py-0.5 text-[11px] font-mono font-medium text-base-blue">
+            <span className="w-1.5 h-1.5 rounded-full bg-base-blue" />
+            {totalMinted.toLocaleString("en-US")} minted on Base
+          </span>
+        )}
+      </div>
 
-      <ShareCard ref={cardRef} {...props} />
+      <ShareCard ref={cardRef} {...props} edition={nextEdition} />
 
-      <div className="mt-4 flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2.5">
-        {/* Mint + quantity — left */}
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={handleMint}
-            disabled={minting}
-            className="flex-1 sm:flex-initial sm:min-w-[5.5rem] inline-flex items-center justify-center bg-base-blue hover:bg-base-blueHover disabled:opacity-60 text-white text-sm font-semibold rounded-full px-5 py-2.5 transition-colors whitespace-nowrap"
+      {/* Primary Hero Mint Panel */}
+      <div className="mt-4 rounded-2xl border border-base-blue/20 bg-base-blueLight/35 p-3.5 sm:p-4">
+        <div className="flex items-center justify-between gap-2 mb-2.5">
+          <span className="text-xs font-medium text-base-text">
+            {props.eligible
+              ? `Mint your ${tier.label} card on Base`
+              : "Boost your Base on-chain activity"}
+          </span>
+          <div
+            className="inline-flex items-center rounded-full border border-base-border bg-white p-0.5"
+            role="group"
+            aria-label="Quantity to mint"
           >
-            {minting ? "Minting…" : "Mint"}
-          </button>
-          <div className="relative shrink-0">
-            <select
-              aria-label="Quantity to mint"
-              value={qty}
-              onChange={(e) => setQty(Number(e.target.value))}
-              disabled={minting}
-              className="appearance-none bg-base-panel hover:bg-base-panelStrong disabled:opacity-60 border border-base-border rounded-full pl-3.5 pr-8 py-2.5 text-sm font-semibold text-base-text text-center cursor-pointer transition-colors"
-            >
-              {/* Capped at 5 so mintBatch with an on-chain SVG tokenURI stays
-                  safely under Base's 16.77M per-tx gas cap. */}
-              {Array.from({ length: 5 }, (_, i) => i + 1).map((n) => (
-                <option key={n} value={n}>
-                  {n}
-                </option>
-              ))}
-            </select>
-            <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[9px] text-base-mute">
-              ▼
-            </span>
+            {QTY_OPTIONS.map((n) => (
+              <button
+                key={n}
+                type="button"
+                disabled={minting}
+                onClick={() => setQty(n)}
+                className={`px-2.5 py-0.5 text-xs font-mono font-semibold rounded-full transition-colors ${
+                  qty === n
+                    ? "bg-base-blue text-white"
+                    : "text-base-mute hover:text-base-text"
+                }`}
+              >
+                {n}×
+              </button>
+            ))}
           </div>
         </div>
 
-        {/* Share + Copy + Download */}
-        <div className="flex flex-wrap gap-2 sm:ml-auto">
-          <button
-            type="button"
-            onClick={handleShare}
-            className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 bg-base-text hover:bg-black text-white text-sm font-semibold rounded-full px-4 py-2.5 transition-colors whitespace-nowrap"
-          >
-            Share on X
-            <span aria-hidden>→</span>
-          </button>
-          <button
-            type="button"
-            onClick={handleCopy}
-            className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 bg-base-panel hover:bg-base-panelStrong text-base-text text-sm font-semibold rounded-full px-4 py-2.5 border border-base-border transition-colors whitespace-nowrap"
-          >
-            {copied ? "Copied!" : "Copy image"}
-          </button>
-          <button
-            type="button"
-            onClick={handleDownload}
-            disabled={downloading}
-            className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 bg-base-panel hover:bg-base-panelStrong disabled:opacity-60 text-base-text text-sm font-semibold rounded-full px-4 py-2.5 border border-base-border transition-colors whitespace-nowrap"
-          >
-            {downloaded ? "Saved!" : "Download"}
-          </button>
+        <button
+          type="button"
+          onClick={handleMint}
+          disabled={minting}
+          className="w-full inline-flex items-center justify-center gap-2 bg-base-blue hover:bg-base-blueHover disabled:opacity-60 text-white text-sm sm:text-[15px] font-semibold rounded-full px-5 py-3 shadow-sm transition-colors"
+        >
+          {minting ? (
+            "Minting…"
+          ) : (
+            <>
+              <span>
+                Mint {qty === 1 ? "On-Chain Card" : `${qty} On-Chain Cards`}
+              </span>
+              <span className="opacity-70">·</span>
+              <span className="font-mono">
+                {totalEthStr} ETH{usdLabel ? ` (${usdLabel})` : ""}
+              </span>
+            </>
+          )}
+        </button>
+
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] text-base-mute">
+          <span>100% on-chain SVG NFT · +1 unique contract tx on Base</span>
+          {mintMsg && (
+            <span className={mintOk ? "text-base-green font-medium" : "text-base-mute"}>
+              {mintMsg}{" "}
+              {mintTxHash && (
+                <a
+                  href={`https://basescan.org/tx/${mintTxHash}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="underline hover:text-base-blue font-mono"
+                >
+                  BaseScan ↗
+                </a>
+              )}
+            </span>
+          )}
         </div>
       </div>
 
-      <div className="mt-2 flex flex-col sm:flex-row sm:items-center gap-x-3 gap-y-1 text-xs">
-        <span className="text-base-mute font-mono">
-          {qty} × {MINT_PRICE_ETH} ETH = {totalEth} ETH
-        </span>
-        {mintMsg && (
-          <span className={mintOk ? "text-base-green" : "text-base-mute"}>
-            {mintMsg}
-          </span>
-        )}
+      {/* Quiet secondary share/export utilities */}
+      <div className="mt-2.5 flex items-center justify-between gap-2">
+        <button
+          type="button"
+          onClick={handleShare}
+          className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-full border border-base-border bg-white hover:bg-base-panel px-3 py-2 text-xs font-medium text-base-text transition-colors whitespace-nowrap"
+        >
+          Share on X
+          <span aria-hidden>→</span>
+        </button>
+        <button
+          type="button"
+          onClick={handleCopy}
+          className="flex-1 inline-flex items-center justify-center rounded-full border border-base-border bg-white hover:bg-base-panel px-3 py-2 text-xs font-medium text-base-mute hover:text-base-text transition-colors whitespace-nowrap"
+        >
+          {copied ? "Copied!" : "Copy image"}
+        </button>
+        <button
+          type="button"
+          onClick={handleDownload}
+          disabled={downloading}
+          className="flex-1 inline-flex items-center justify-center rounded-full border border-base-border bg-white hover:bg-base-panel disabled:opacity-60 px-3 py-2 text-xs font-medium text-base-mute hover:text-base-text transition-colors whitespace-nowrap"
+        >
+          {downloaded ? "Saved!" : "Download PNG"}
+        </button>
       </div>
     </div>
   );
