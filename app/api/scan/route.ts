@@ -1,32 +1,46 @@
 import { NextRequest, NextResponse } from "next/server";
 
-// Explorer proxy. The browser used to call base.blockscout.com directly, so
-// every visitor spent their own IP's anonymous rate limit and got
-// "Too many requests" after a few lookups. Here the call is made server-side
-// with an API key, and the CDN caches the answer, so the whole site shares one
-// generous quota instead of each visitor sharing none.
+// Explorer proxy with Envio HyperSync as primary free backend.
+//
+// Why HyperSync first:
+//   - Blockscout's public host (`base.blockscout.com`) sits behind Cloudflare
+//     403 challenges and its keyed Pro tier returns 402 once credits run out.
+//   - Etherscan V2's free tier dropped Base (8453).
+//   - Envio HyperSync (`base.hypersync.xyz/query`) offers a free tier with no
+//     credit card and no monthly volume cap, returning full Base history in
+//     ~300–500 ms. Results are cached at the Vercel CDN for 5 minutes.
 
-// Etherscan's multichain V2 endpoint covers Base (chain id 8453) and takes the
-// same module/action parameters as Blockscout, so the response shape the client
-// parses is unchanged. It is the fallback only — Blockscout is the source the
-// scoring criteria were built and calibrated against.
+const HYPERSYNC_BASE_URL = "https://base.hypersync.xyz/query";
 const ETHERSCAN_V2 = "https://api.etherscan.io/v2/api";
 const BASE_CHAIN_ID = "8453";
-// Public instance: no key, throttled per IP.
 const BLOCKSCOUT = "https://base.blockscout.com/api";
-// Keyed instance: a different host entirely — an apikey on base.blockscout.com
-// is ignored. This is where the free dev.blockscout.com key raises the limit to
-// 5 req/s and 100k credits/day.
 const BLOCKSCOUT_PRO = "https://api.blockscout.com/v2/api";
 
-// Only the calls lib/basescan.ts actually makes. Without an allowlist this
-// route would be an open proxy that anyone could point at any address or
-// action and burn our key with.
+// ERC-20 Transfer(address indexed from, address indexed to, uint256 value)
+const ERC20_TRANSFER_TOPIC =
+  "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+
+// Official Base L2StandardBridge ETH deposit finalization event (fallback for
+// lib/bridge.ts if Routescan L1 is rate-limited).
+const L2_STANDARD_BRIDGE = "0x4200000000000000000000000000000000000010";
+const ETH_BRIDGE_FINALIZED_TOPIC =
+  "0x31b2166ff604fc5672ea5df08a78081d2bc6d746cadce880747f3643d819e83d";
+
+// Exact decimals for the valued tokens in lib/pricing.ts (all other ERC-20s
+// are valued at $0 and only contribute timestamps, so default "18" is safe).
+const KNOWN_TOKEN_DECIMALS: Record<string, string> = {
+  "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913": "6", // USDC
+  "0xd9aaec86b65d86f6a7b5b1b0c42ffa531710b6ca": "6", // USDbC
+  "0xfde4c96c8593536e31f229ea8f37b2ada2699bb2": "6", // USDT
+  "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf": "8", // cbBTC
+};
+
 const ALLOWED_ACTIONS = new Set([
   "txlist",
   "txlistinternal",
   "tokentx",
   "balance",
+  "bridge",
 ]);
 
 const FORWARDED_PARAMS = [
@@ -42,27 +56,278 @@ const FORWARDED_PARAMS = [
 ];
 
 const UPSTREAM_TIMEOUT_MS = 5_000;
-// Blockscout answers roughly one request in three right now — the rest come
-// back as HTTP 500 with no pattern. Retrying the same upstream a couple of
-// times turns that into a usable success rate and keeps traffic off the paid
-// fallback. Only 5xx and timeouts are retried; a 429 means the window is spent.
-const UPSTREAM_ATTEMPTS = 3;
-const RETRY_DELAY_MS = 400;
-// Hard ceiling for the whole route. The browser gives up on this request after
-// 10s and moves to its own fallback, so answering later than this is worse than
-// answering "unavailable" now: it just delays the working path.
-const TOTAL_BUDGET_MS = 7_000;
+const UPSTREAM_ATTEMPTS = 2;
+const RETRY_DELAY_MS = 350;
+const TOTAL_BUDGET_MS = 8_000;
+const HYPERSYNC_BUDGET_MS = 6_500;
+const MAX_HYPERSYNC_PAGES = 15;
+const MAX_TX_ROWS = 2_500;
+const MAX_TOKEN_ROWS = 1_000;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-async function fetchUpstream(url: string, timeoutMs: number): Promise<Response> {
+function toDecString(v: unknown): string {
+  if (typeof v === "number" && Number.isFinite(v)) return Math.trunc(v).toString();
+  if (typeof v === "bigint") return v.toString();
+  if (typeof v === "string" && v.length > 0) {
+    try {
+      return BigInt(v).toString();
+    } catch {
+      return "0";
+    }
+  }
+  return "0";
+}
+
+function toNum(v: unknown): number {
+  if (typeof v === "number" && Number.isFinite(v)) return v;
+  if (typeof v === "string" && v.length > 0) {
+    const n =
+      v.startsWith("0x") || v.startsWith("0X") ? parseInt(v, 16) : Number(v);
+    return Number.isFinite(n) ? n : 0;
+  }
+  return 0;
+}
+
+function toTopicAddr(addr: string): string {
+  return "0x000000000000000000000000" + addr.toLowerCase().replace(/^0x/, "");
+}
+
+function topicToAddr(topic: unknown): string {
+  if (typeof topic !== "string" || topic.length < 42) return "";
+  return "0x" + topic.slice(-40).toLowerCase();
+}
+
+function parseLogWord(data: unknown): string {
+  if (typeof data !== "string" || !data.startsWith("0x") || data.length < 66) {
+    return "0";
+  }
+  try {
+    return BigInt("0x" + data.slice(2, 66)).toString();
+  } catch {
+    return "0";
+  }
+}
+
+type HsBlock = { number?: number | string; timestamp?: number | string };
+type HsTx = {
+  block_number?: number | string;
+  hash?: string;
+  from?: string;
+  to?: string | null;
+  value?: string | number;
+  input?: string;
+};
+type HsLog = {
+  block_number?: number | string;
+  transaction_hash?: string;
+  address?: string;
+  topic0?: string;
+  topic1?: string;
+  topic2?: string;
+  topics?: string[];
+  data?: string;
+};
+type HsBatch = {
+  blocks?: HsBlock[];
+  transactions?: HsTx[];
+  logs?: HsLog[];
+};
+type HsResponse = {
+  archive_height?: number | null;
+  next_block?: number;
+  data?: HsBatch[] | HsBatch;
+};
+
+async function fetchUpstream(
+  url: string,
+  timeoutMs: number,
+  init?: RequestInit
+): Promise<Response> {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    return await fetch(url, { cache: "no-store", signal: ctrl.signal });
+    return await fetch(url, { cache: "no-store", ...init, signal: ctrl.signal });
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function queryHyperSyncAction(
+  action: "txlist" | "tokentx" | "bridge",
+  address: string,
+  token: string,
+  tried: string[]
+): Promise<unknown[] | null> {
+  const lower = address.toLowerCase();
+  const addrTopic = toTopicAddr(lower);
+
+  const startedAt = Date.now();
+  let fromBlock = 0;
+  const blockTs = new Map<number, string>();
+  const rows: unknown[] = [];
+
+  for (let page = 0; page < MAX_HYPERSYNC_PAGES; page++) {
+    const remainingMs = HYPERSYNC_BUDGET_MS - (Date.now() - startedAt);
+    if (remainingMs < 800) break;
+
+    let body: Record<string, unknown>;
+    if (action === "txlist") {
+      body = {
+        from_block: fromBlock,
+        transactions: [{ from: [lower] }, { to: [lower] }],
+        field_selection: {
+          block: ["number", "timestamp"],
+          transaction: ["block_number", "hash", "from", "to", "value", "input"],
+        },
+        max_num_transactions: MAX_TX_ROWS,
+      };
+    } else if (action === "tokentx") {
+      body = {
+        from_block: fromBlock,
+        logs: [
+          { topics: [[ERC20_TRANSFER_TOPIC], [addrTopic]] },
+          { topics: [[ERC20_TRANSFER_TOPIC], [], [addrTopic]] },
+        ],
+        field_selection: {
+          block: ["number", "timestamp"],
+          log: [
+            "block_number",
+            "transaction_hash",
+            "address",
+            "topic0",
+            "topic1",
+            "topic2",
+            "data",
+          ],
+        },
+        max_num_logs: MAX_TOKEN_ROWS,
+      };
+    } else {
+      body = {
+        from_block: fromBlock,
+        logs: [
+          {
+            address: [L2_STANDARD_BRIDGE],
+            topics: [[ETH_BRIDGE_FINALIZED_TOPIC], [], [addrTopic]],
+          },
+        ],
+        field_selection: {
+          log: ["transaction_hash", "data"],
+        },
+        max_num_logs: 500,
+      };
+    }
+
+    let res: Response;
+    try {
+      res = await fetchUpstream(
+        HYPERSYNC_BASE_URL,
+        Math.min(UPSTREAM_TIMEOUT_MS, remainingMs),
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify(body),
+        }
+      );
+    } catch {
+      tried.push("hypersync:timeout");
+      return page > 0 ? rows : null;
+    }
+
+    if (!res.ok) {
+      let detail = "";
+      try {
+        detail = (await res.text()).replace(/\s+/g, " ").slice(0, 60);
+      } catch {}
+      tried.push(`hypersync:${res.status}${detail ? `:${detail}` : ""}`);
+      return page > 0 ? rows : null;
+    }
+
+    const json = (await res.json()) as HsResponse;
+    const batches: HsBatch[] = Array.isArray(json.data)
+      ? json.data
+      : json.data
+        ? [json.data]
+        : [];
+
+    for (const batch of batches) {
+      for (const b of batch.blocks ?? []) {
+        const num = toNum(b.number);
+        if (num > 0 || b.number === 0) {
+          blockTs.set(num, toDecString(b.timestamp));
+        }
+      }
+
+      if (action === "txlist") {
+        for (const tx of batch.transactions ?? []) {
+          const blk = toNum(tx.block_number);
+          // Only the 4-byte selector is needed for `isContract(input)` — trim
+          // huge calldata so the JSON response to the browser stays tiny.
+          const rawInput = tx.input ?? "0x";
+          const input = rawInput.length > 10 ? rawInput.slice(0, 10) : rawInput;
+          rows.push({
+            blockNumber: String(blk),
+            timeStamp: blockTs.get(blk) ?? "0",
+            hash: tx.hash ?? "",
+            from: (tx.from ?? "").toLowerCase(),
+            to: (tx.to ?? "").toLowerCase(),
+            value: toDecString(tx.value),
+            gasUsed: "0",
+            isError: "0",
+            txreceipt_status: "1",
+            contractAddress: "",
+            input,
+          });
+        }
+      } else if (action === "tokentx") {
+        for (const log of batch.logs ?? []) {
+          const blk = toNum(log.block_number);
+          const contract = (log.address ?? "").toLowerCase();
+          const t1 = log.topic1 ?? log.topics?.[1];
+          const t2 = log.topic2 ?? log.topics?.[2];
+          rows.push({
+            blockNumber: String(blk),
+            timeStamp: blockTs.get(blk) ?? "0",
+            hash: log.transaction_hash ?? "",
+            from: topicToAddr(t1),
+            to: topicToAddr(t2),
+            value: parseLogWord(log.data),
+            contractAddress: contract,
+            tokenSymbol: "",
+            tokenDecimal: KNOWN_TOKEN_DECIMALS[contract] ?? "18",
+          });
+        }
+      } else {
+        for (const log of batch.logs ?? []) {
+          rows.push({
+            transactionHash: log.transaction_hash ?? "",
+            data: log.data ?? "0x",
+          });
+        }
+      }
+    }
+
+    const nextBlock = typeof json.next_block === "number" ? json.next_block : 0;
+    const height =
+      typeof json.archive_height === "number" ? json.archive_height : 0;
+
+    if (
+      (action === "txlist" && rows.length >= MAX_TX_ROWS) ||
+      (action === "tokentx" && rows.length >= MAX_TOKEN_ROWS)
+    ) {
+      break;
+    }
+    if (nextBlock <= fromBlock || (height > 0 && nextBlock >= height)) {
+      break;
+    }
+    fromBlock = nextBlock;
+  }
+
+  return rows;
 }
 
 export async function GET(req: NextRequest) {
@@ -83,7 +348,49 @@ export async function GET(req: NextRequest) {
     );
   }
 
+  const tried: string[] = [];
+  const hypersyncToken = process.env.HYPERSYNC_API_TOKEN?.trim();
+
+  // 1. Primary free backend: Envio HyperSync (txlist, tokentx, bridge).
+  if (
+    hypersyncToken &&
+    (action === "txlist" || action === "tokentx" || action === "bridge")
+  ) {
+    const hsRows = await queryHyperSyncAction(
+      action,
+      address,
+      hypersyncToken,
+      tried
+    );
+    if (hsRows !== null) {
+      return NextResponse.json(
+        { status: "1", message: "OK", result: hsRows },
+        {
+          headers: {
+            "Cache-Control":
+              "public, s-maxage=300, stale-while-revalidate=1800",
+            "x-scan-upstream": "hypersync",
+            "x-scan-tried": [...tried, "hypersync:ok"].join(","),
+          },
+        }
+      );
+    }
+  }
+
+  // `bridge` is HyperSync-only; don't forward it to Etherscan/Blockscout.
+  if (action === "bridge") {
+    return NextResponse.json(
+      { status: "0", message: "Bridge index unavailable", result: null },
+      {
+        status: 503,
+        headers: { "x-scan-tried": tried.join(",") || "no-hypersync-token" },
+      }
+    );
+  }
+
+  // 2. Fallback explorer chain (Blockscout Pro -> Blockscout Public -> Etherscan).
   const key = process.env.BASESCAN_API_KEY?.trim();
+  const blockscoutKey = process.env.BLOCKSCOUT_API_KEY?.trim();
 
   const etherscanUrl = new URL(ETHERSCAN_V2);
   etherscanUrl.searchParams.set("chainid", BASE_CHAIN_ID);
@@ -98,11 +405,6 @@ export async function GET(req: NextRequest) {
     const value = params.get(name);
     if (value !== null) blockscoutUrl.searchParams.set(name, value);
   }
-  // Anonymous Blockscout requests are throttled hard, and the refusal comes
-  // back disguised as a server error ("Something went wrong.", HTTP 500) rather
-  // than a clean 429. The free dev.blockscout.com key avoids that, but only on
-  // the keyed host below.
-  const blockscoutKey = process.env.BLOCKSCOUT_API_KEY?.trim();
 
   const blockscoutProUrl = new URL(BLOCKSCOUT_PRO);
   blockscoutProUrl.searchParams.set("chain_id", BASE_CHAIN_ID);
@@ -112,9 +414,6 @@ export async function GET(req: NextRequest) {
   }
   if (blockscoutKey) blockscoutProUrl.searchParams.set("apikey", blockscoutKey);
 
-  // Blockscout stays the source of truth — the scoring was calibrated on it.
-  // Keyed host first when a key exists, then the public instance, and Etherscan
-  // only as a last resort (its free tier does not even cover Base).
   const targets: { url: string; name: string }[] = [
     ...(blockscoutKey
       ? [{ url: blockscoutProUrl.toString(), name: "blockscout-pro" }]
@@ -125,13 +424,7 @@ export async function GET(req: NextRequest) {
 
   let lastStatus = 502;
   let lastBody: unknown = null;
-  // One line per upstream attempt, surfaced as a response header so a failure
-  // can be diagnosed from outside without leaking the key.
-  const tried: string[] = [];
-
   const startedAt = Date.now();
-  // Time left in the budget. Each attempt gets at most this, so a slow upstream
-  // can never push the whole route past the browser's own 10s cutoff.
   const remaining = () => TOTAL_BUDGET_MS - (Date.now() - startedAt);
   let budgetSpent = false;
 
@@ -146,55 +439,43 @@ export async function GET(req: NextRequest) {
         break;
       }
       try {
-      const res = await fetchUpstream(target, attemptMs);
-      lastStatus = res.status;
-      if (!res.ok) {
-        tried.push(`${upstream}:${res.status}`);
-        // 5xx is the flaky-Blockscout case and worth another shot; 4xx (429,
-        // 402, 400) will answer the same way until the window or plan changes.
-        if (res.status >= 500 && attempt < UPSTREAM_ATTEMPTS - 1) continue;
-        break;
-      }
+        const res = await fetchUpstream(target, attemptMs);
+        lastStatus = res.status;
+        if (!res.ok) {
+          tried.push(`${upstream}:${res.status}`);
+          if (res.status >= 500 && attempt < UPSTREAM_ATTEMPTS - 1) continue;
+          break;
+        }
 
-      const json = await res.json();
-      lastBody = json;
+        const json = await res.json();
+        lastBody = json;
 
-      // A throttled upstream answers with HTTP 200 and status "0". Blockscout
-      // puts the reason in `message` with a null result ("Too many requests…"),
-      // Etherscan puts it in `result` — check both, or the refusal gets passed
-      // to the client as if it were data. An empty-but-valid answer
-      // ("No transactions found") must still pass through untouched.
-      const body = json as {
-        status?: string;
-        message?: string;
-        result?: unknown;
-      };
-      const reason = [
-        typeof body.result === "string" ? body.result : "",
-        body.message ?? "",
-      ].join(" ");
-      const refused =
-        body.status !== "1" &&
-        /rate limit|too many requests|max calls|invalid api key/i.test(reason);
-      if (refused) {
-        tried.push(`${upstream}:refused`);
-        break;
-      }
+        const body = json as {
+          status?: string;
+          message?: string;
+          result?: unknown;
+        };
+        const reason = [
+          typeof body.result === "string" ? body.result : "",
+          body.message ?? "",
+        ].join(" ");
+        const refused =
+          body.status !== "1" &&
+          /rate limit|too many requests|max calls|invalid api key/i.test(reason);
+        if (refused) {
+          tried.push(`${upstream}:refused`);
+          break;
+        }
 
-      return NextResponse.json(json, {
-        headers: {
-          // A wallet's history barely changes minute to minute; caching at the
-          // CDN keeps repeat lookups off the upstream quota entirely.
-          "Cache-Control":
-            "public, s-maxage=300, stale-while-revalidate=1800",
-          // Which upstream actually answered — makes it possible to tell from
-          // outside whether the key is in play, without exposing the key.
-          "x-scan-upstream": upstream,
-          "x-scan-tried": [...tried, `${upstream}:ok`].join(","),
-        },
-      });
+        return NextResponse.json(json, {
+          headers: {
+            "Cache-Control":
+              "public, s-maxage=300, stale-while-revalidate=1800",
+            "x-scan-upstream": upstream,
+            "x-scan-tried": [...tried, `${upstream}:ok`].join(","),
+          },
+        });
       } catch {
-        // Timeout or network error — retry, then move to the next upstream.
         lastStatus = 504;
         tried.push(`${upstream}:timeout`);
       }

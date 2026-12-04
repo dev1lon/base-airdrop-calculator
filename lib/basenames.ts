@@ -1,5 +1,4 @@
 import { createPublicClient, http, fallback, namehash, keccak256, toHex, encodePacked } from "viem";
-import { ANKR_BASE_RPC } from "./ankr";
 import { base } from "viem/chains";
 
 const REGISTRY = "0xb94704422c2a1e396835a571837aa5ae53285a95" as const;
@@ -36,12 +35,7 @@ const RESOLVER_ABI = [
 // it only ever applied to server-side rendering. Kept for that case.
 const envRpc = process.env.ALCHEMY_RPC?.trim();
 
-// Free public nodes first, the paid Ankr endpoint last: these are cheap reads
-// (balance, basename, NFT ownership) that any node answers, so the paid quota
-// is saved for the Advanced API calls that actually need it. Every entry here
-// was verified with a live eth_getBalance call. Dropped
-// https://rpc.ankr.com/base (now answers "Unauthorized: You must authenticate")
-// and https://base.llamarpc.com (HTTP 521) — both were dead weight in the chain.
+// Free public Base RPCs verified with live eth_blockNumber / eth_getBalance.
 const RPC_URLS = [
   ...(envRpc ? [envRpc] : []),
   "https://base-rpc.publicnode.com",
@@ -50,7 +44,6 @@ const RPC_URLS = [
   "https://base.gateway.tenderly.co",
   "https://base.meowrpc.com",
   "https://1rpc.io/base",
-  ANKR_BASE_RPC,
 ];
 
 const client = createPublicClient({

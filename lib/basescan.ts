@@ -1,14 +1,10 @@
 import { baseClient } from "./basenames";
-import { getNormalTxsAnkr, getTokenTxsAnkr } from "./ankrscan";
 
-// Blockscout is called straight from the visitor's browser on purpose: its
-// rate limit is per IP, so every person gets their own quota. Routing everyone
-// through our server instead put the whole site behind one shared Vercel egress
-// IP, which Blockscout throttles almost immediately (HTTP 429).
-const DIRECT_URL = "https://base.blockscout.com/api";
-// Same-origin proxy (app/api/scan/route.ts) — only for when this visitor's own
-// IP is throttled. It can also reach Etherscan with a server-side key.
+// Same-origin proxy (app/api/scan/route.ts) goes first: it uses Envio
+// HyperSync (free, fast, no Cloudflare challenges) with Vercel CDN caching.
+// Direct browser calls to base.blockscout.com remain as a last-resort fallback.
 const PROXY_URL = "/api/scan/";
+const DIRECT_URL = "https://base.blockscout.com/api";
 const PAGE_LIMIT = "1000";
 // tokentx rows carry the parent tx's full `input` calldata (unused here but up
 // to tens of KB each — a busy wallet's 1000-row page can hit 30+ MB and >10 s,
@@ -128,7 +124,7 @@ const brokenActions = new Set<string>();
 // of failed Blockscout attempts again before reaching the fallback. Short TTL,
 // so an endpoint that gets fixed is picked back up on its own.
 const BROKEN_TTL_MS = 10 * 60 * 1000;
-const BROKEN_KEY = "bac_broken_actions";
+const BROKEN_KEY = "bac_broken_actions_v2";
 
 function loadBrokenActions() {
   if (typeof window === "undefined") return;
@@ -178,7 +174,7 @@ async function call<T>(
     throw new ApiUnavailableError(`Blockscout ${action} known-broken this session`);
   }
 
-  const targets = [DIRECT_URL, PROXY_URL].map((base) => {
+  const targets = [PROXY_URL, DIRECT_URL].map((base) => {
     const url = new URL(base, origin);
     for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
     return url.toString();
@@ -213,15 +209,7 @@ async function call<T>(
 }
 
 export async function getNormalTxs(address: string): Promise<NormalTx[]> {
-  // Critical: txCount / months / value all derive from this. A failed request
-  // must not be mistaken for an empty wallet, so propagate the error — but try
-  // Ankr first-hand before giving up, since Blockscout outages are frequent.
-  try {
-    return await callNormalTxs(address);
-  } catch (e) {
-    console.warn("[basescan] txlist via Blockscout failed, trying Ankr:", e);
-    return getNormalTxsAnkr(address);
-  }
+  return callNormalTxs(address);
 }
 
 function callNormalTxs(address: string): Promise<NormalTx[]> {
@@ -263,14 +251,7 @@ export async function getInternalTxs(
 }
 
 export async function getTokenTxs(address: string): Promise<TokenTx[]> {
-  // Critical for token bridge/value criteria. A rate-limit string must not
-  // become "no token activity".
-  try {
-    return await callTokenTxs(address);
-  } catch (e) {
-    console.warn("[basescan] tokentx via Blockscout failed, trying Ankr:", e);
-    return getTokenTxsAnkr(address);
-  }
+  return callTokenTxs(address);
 }
 
 function callTokenTxs(address: string): Promise<TokenTx[]> {
