@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 
+export const maxDuration = 25;
+
 // Explorer proxy with Envio HyperSync as primary free backend.
 //
 // Why HyperSync first:
@@ -21,6 +23,8 @@ const BLOCKSCOUT_PRO = "https://api.blockscout.com/v2/api";
 const ERC20_TRANSFER_TOPIC =
   "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 
+// Official Base L2StandardBridge (for incoming ERC-20 bridge deposits).
+const L2_STANDARD_BRIDGE = "0x4200000000000000000000000000000000000010";
 // Official Base L1 bridge contracts on Ethereum mainnet (from Base L1 genesis).
 const BASE_L1_GENESIS_BLOCK = 17481768;
 const L1_STANDARD_BRIDGE = "0x3154cf16ccdb4c6d922629664174b904d80f2c35";
@@ -30,23 +34,14 @@ const ETH_BRIDGE_INITIATED_TOPIC =
 const TRANSACTION_DEPOSITED_TOPIC =
   "0xb3813568d9991fc951961fcb4c784893574240a28925604d09fc577c55bb7c32";
 
-// Valued tokens from lib/pricing.ts with exact decimals. Filtering HyperSync
-// logs to these contracts avoids ERC-721 / spam-airdrop Transfer logs (which
-// share the same Transfer topic0) crowding out real USDC/WETH history.
+// Exact decimals for the valued tokens in lib/pricing.ts (all other ERC-20s
+// are valued at $0 and only contribute timestamps, so default "18" is safe).
 const KNOWN_TOKEN_DECIMALS: Record<string, string> = {
   "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913": "6", // USDC
   "0xd9aaec86b65d86f6a7b5b1b0c42ffa531710b6ca": "6", // USDbC
   "0xfde4c96c8593536e31f229ea8f37b2ada2699bb2": "6", // USDT
-  "0x50c5725949a6f0c72e6c4a641f24049a917db0cb": "18", // DAI
-  "0x9e1028f5f1d5ede59748ffcee5532509976840e0": "18", // crvUSD
-  "0x4200000000000000000000000000000000000006": "18", // WETH
-  "0x2ae3f1ec7f1f5012cfeab0185bfc7aa3cf0dec22": "18", // cbETH
-  "0xc1cba3fcea344f92d9239c08c0568f6f2f0ee452": "18", // wstETH
-  "0x04c0599ae5a44757c0af6f9ec3b93da8976c150a": "18", // weETH
-  "0x2416092f143378750bb29b79ed961ab195cceea5": "18", // ezETH
   "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf": "8", // cbBTC
 };
-const VALUED_TOKEN_ADDRESSES = Object.keys(KNOWN_TOKEN_DECIMALS);
 
 const ALLOWED_ACTIONS = new Set([
   "txlist",
@@ -69,13 +64,14 @@ const FORWARDED_PARAMS = [
 ];
 
 const UPSTREAM_TIMEOUT_MS = 5_000;
+const HYPERSYNC_REQ_TIMEOUT_MS = 9_000;
 const UPSTREAM_ATTEMPTS = 2;
 const RETRY_DELAY_MS = 350;
 const TOTAL_BUDGET_MS = 8_000;
-const HYPERSYNC_BUDGET_MS = 6_500;
+const HYPERSYNC_BUDGET_MS = 12_000;
 const MAX_HYPERSYNC_PAGES = 15;
 const MAX_TX_ROWS = 2_500;
-const MAX_TOKEN_ROWS = 1_000;
+const MAX_TOKEN_ROWS = 1_500;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -197,16 +193,20 @@ async function queryHyperSyncAction(
         max_num_transactions: MAX_TX_ROWS,
       };
     } else if (action === "tokentx") {
+      // Query only outgoing transfers from the user (for aggValueUsd + months)
+      // and incoming ERC-20 deposits from L2StandardBridge (for bridgedUsd).
+      // Skipping generic incoming transfers avoids spam NFTs/airdrops crowding
+      // out real history and keeps HyperSync bloom-filter lookups sub-second.
       body = {
         from_block: fromBlock,
         logs: [
+          { topics: [[ERC20_TRANSFER_TOPIC], [addrTopic]] },
           {
-            address: VALUED_TOKEN_ADDRESSES,
-            topics: [[ERC20_TRANSFER_TOPIC], [addrTopic]],
-          },
-          {
-            address: VALUED_TOKEN_ADDRESSES,
-            topics: [[ERC20_TRANSFER_TOPIC], [], [addrTopic]],
+            topics: [
+              [ERC20_TRANSFER_TOPIC],
+              [toTopicAddr(L2_STANDARD_BRIDGE)],
+              [addrTopic],
+            ],
           },
         ],
         field_selection: {
@@ -247,7 +247,7 @@ async function queryHyperSyncAction(
     try {
       res = await fetchUpstream(
         endpoint,
-        Math.min(UPSTREAM_TIMEOUT_MS, remainingMs),
+        Math.min(HYPERSYNC_REQ_TIMEOUT_MS, remainingMs),
         {
           method: "POST",
           headers: {

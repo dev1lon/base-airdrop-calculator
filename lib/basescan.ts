@@ -12,7 +12,7 @@ const PAGE_LIMIT = "1000";
 // payload light and fast; tx/contract counts come from txlist, so tokens only
 // need a recent sample for stablecoin value and ERC-20 bridge detection.
 const TOKEN_PAGE_LIMIT = "200";
-const REQUEST_TIMEOUT_MS = 15_000;
+const REQUEST_TIMEOUT_MS = 20_000;
 // Per route, and two routes are tried (direct, then proxy) before the Ankr
 // fallback takes over. Kept at 2 so a Blockscout outage costs ~4 quick failures
 // instead of a minute of retries before the user sees a result.
