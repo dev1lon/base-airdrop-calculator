@@ -685,7 +685,7 @@ export async function GET(req: NextRequest) {
           {
             headers: {
               "Cache-Control":
-                "public, s-maxage=3600, stale-while-revalidate=7200",
+                "public, s-maxage=60, stale-while-revalidate=120",
               "x-scan-upstream": "hypersync",
               "x-scan-tried": [...tried, "hypersync:ok"].join(","),
             },
@@ -715,7 +715,7 @@ export async function GET(req: NextRequest) {
           {
             headers: {
               "Cache-Control":
-                "public, s-maxage=3600, stale-while-revalidate=7200",
+                "public, s-maxage=60, stale-while-revalidate=120",
               "x-scan-upstream": "alchemy",
               "x-scan-tried": [...tried, "alchemy:ok"].join(","),
             },
@@ -820,7 +820,7 @@ export async function GET(req: NextRequest) {
         return NextResponse.json(json, {
           headers: {
             "Cache-Control":
-              "public, s-maxage=300, stale-while-revalidate=1800",
+              "public, s-maxage=60, stale-while-revalidate=120",
             "x-scan-upstream": upstream,
             "x-scan-tried": [...tried, `${upstream}:ok`].join(","),
           },
