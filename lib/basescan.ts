@@ -208,6 +208,45 @@ async function call<T>(
   return fallback;
 }
 
+export async function getWalletHistory(
+  address: string
+): Promise<{ normal: NormalTx[]; tokens: TokenTx[] }> {
+  // Single combined server call -> one HyperSync pass for both txs and ERC-20
+  // transfers, cutting API usage in half. Falls back to separate calls only if
+  // the combined endpoint is unavailable.
+  if (typeof window !== "undefined") {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS);
+    try {
+      const url = `${PROXY_URL}?module=account&action=history&address=${encodeURIComponent(address)}`;
+      const res = await fetch(url, { cache: "no-store", signal: ctrl.signal });
+      if (res.ok) {
+        const json = (await res.json()) as {
+          status?: string;
+          result?: { normal?: NormalTx[]; tokens?: TokenTx[] };
+        };
+        if (
+          json.status === "1" &&
+          Array.isArray(json.result?.normal) &&
+          Array.isArray(json.result?.tokens)
+        ) {
+          return { normal: json.result.normal, tokens: json.result.tokens };
+        }
+      }
+    } catch {
+      // Fall through to legacy split calls below.
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const [normal, tokens] = await Promise.all([
+    getNormalTxs(address),
+    getTokenTxs(address),
+  ]);
+  return { normal, tokens };
+}
+
 export async function getNormalTxs(address: string): Promise<NormalTx[]> {
   return callNormalTxs(address);
 }

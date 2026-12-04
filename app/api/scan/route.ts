@@ -44,6 +44,7 @@ const KNOWN_TOKEN_DECIMALS: Record<string, string> = {
 };
 
 const ALLOWED_ACTIONS = new Set([
+  "history",
   "txlist",
   "txlistinternal",
   "tokentx",
@@ -64,14 +65,16 @@ const FORWARDED_PARAMS = [
 ];
 
 const UPSTREAM_TIMEOUT_MS = 5_000;
-const HYPERSYNC_REQ_TIMEOUT_MS = 15_000;
+const HYPERSYNC_REQ_TIMEOUT_MS = 12_000;
 const UPSTREAM_ATTEMPTS = 2;
 const RETRY_DELAY_MS = 350;
 const TOTAL_BUDGET_MS = 8_000;
-const HYPERSYNC_BUDGET_MS = 18_000;
-const MAX_HYPERSYNC_PAGES = 15;
-const MAX_TX_ROWS = 2_500;
-const MAX_TOKEN_ROWS = 1_500;
+const HYPERSYNC_BUDGET_MS = 14_000;
+// Keep page count tight so one mega-whale wallet never exhausts the free
+// 60-second HyperSync fair-use window (scoring maxes out at 100 txs / 9 months).
+const MAX_HYPERSYNC_PAGES = 4;
+const MAX_TX_ROWS = 1_000;
+const MAX_TOKEN_ROWS = 1_000;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -163,11 +166,11 @@ async function fetchUpstream(
 }
 
 async function queryHyperSyncAction(
-  action: "txlist" | "tokentx" | "bridge",
+  action: "history" | "txlist" | "tokentx" | "bridge",
   address: string,
   token: string,
   tried: string[]
-): Promise<unknown[] | null> {
+): Promise<unknown | null> {
   const lower = address.toLowerCase();
   const addrTopic = toTopicAddr(lower);
 
@@ -175,14 +178,40 @@ async function queryHyperSyncAction(
   let fromBlock = action === "bridge" ? BASE_L1_GENESIS_BLOCK : 0;
   const endpoint = action === "bridge" ? HYPERSYNC_ETH_URL : HYPERSYNC_BASE_URL;
   const blockTs = new Map<number, string>();
-  const rows: unknown[] = [];
+  const txRows: unknown[] = [];
+  const tokenRows: unknown[] = [];
+  const bridgeRows: unknown[] = [];
+  let retried429 = false;
 
   for (let page = 0; page < MAX_HYPERSYNC_PAGES; page++) {
     const remainingMs = HYPERSYNC_BUDGET_MS - (Date.now() - startedAt);
-    if (remainingMs < 800) break;
+    if (remainingMs < 1_000) break;
 
     let body: Record<string, unknown>;
-    if (action === "txlist") {
+    if (action === "history") {
+      // Single combined pass: fetches normal transactions AND joined ERC-20
+      // Transfer logs emitted by those transactions in ONE HyperSync query,
+      // cutting rate-limit usage in half vs separate txlist + tokentx calls.
+      body = {
+        from_block: fromBlock,
+        transactions: [{ from: [lower] }, { to: [lower] }],
+        join_mode: "JoinAll",
+        field_selection: {
+          block: ["number", "timestamp"],
+          transaction: ["block_number", "hash", "from", "to", "value", "input"],
+          log: [
+            "block_number",
+            "transaction_hash",
+            "address",
+            "topic0",
+            "topic1",
+            "topic2",
+            "data",
+          ],
+        },
+        max_num_transactions: MAX_TX_ROWS,
+      };
+    } else if (action === "txlist") {
       body = {
         from_block: fromBlock,
         transactions: [{ from: [lower] }, { to: [lower] }],
@@ -193,11 +222,6 @@ async function queryHyperSyncAction(
         max_num_transactions: MAX_TX_ROWS,
       };
     } else if (action === "tokentx") {
-      // Match the user's outgoing transactions and join their emitted logs
-      // (`JoinAll`), then keep ERC-20 Transfers in JS. Scanning the `logs`
-      // table directly for the universal Transfer topic0 across 65M Base
-      // blocks takes >10s, whereas joining from `transactions.from` finishes
-      // in ~1–4s with zero incoming spam NFTs.
       body = {
         from_block: fromBlock,
         transactions: [{ from: [lower] }],
@@ -214,7 +238,7 @@ async function queryHyperSyncAction(
             "data",
           ],
         },
-        max_num_transactions: 1_500,
+        max_num_transactions: MAX_TX_ROWS,
       };
     } else {
       body = {
@@ -252,7 +276,16 @@ async function queryHyperSyncAction(
       );
     } catch {
       tried.push("hypersync:timeout");
-      return page > 0 ? rows : null;
+      if (page > 0) break;
+      return null;
+    }
+
+    if (res.status === 429 && !retried429 && remainingMs > 3_000) {
+      retried429 = true;
+      tried.push("hypersync:429-retry");
+      await sleep(1_500);
+      page--;
+      continue;
     }
 
     if (!res.ok) {
@@ -261,7 +294,8 @@ async function queryHyperSyncAction(
         detail = (await res.text()).replace(/\s+/g, " ").slice(0, 60);
       } catch {}
       tried.push(`hypersync:${res.status}${detail ? `:${detail}` : ""}`);
-      return page > 0 ? rows : null;
+      if (page > 0) break;
+      return null;
     }
 
     const json = (await res.json()) as HsResponse;
@@ -279,14 +313,12 @@ async function queryHyperSyncAction(
         }
       }
 
-      if (action === "txlist") {
+      if (action === "history" || action === "txlist") {
         for (const tx of batch.transactions ?? []) {
           const blk = toNum(tx.block_number);
-          // Only the 4-byte selector is needed for `isContract(input)` — trim
-          // huge calldata so the JSON response to the browser stays tiny.
           const rawInput = tx.input ?? "0x";
           const input = rawInput.length > 10 ? rawInput.slice(0, 10) : rawInput;
-          rows.push({
+          txRows.push({
             blockNumber: String(blk),
             timeStamp: blockTs.get(blk) ?? "0",
             hash: tx.hash ?? "",
@@ -300,7 +332,9 @@ async function queryHyperSyncAction(
             input,
           });
         }
-      } else if (action === "tokentx") {
+      }
+
+      if (action === "history" || action === "tokentx") {
         for (const log of batch.logs ?? []) {
           const t0 = (log.topic0 ?? log.topics?.[0] ?? "").toLowerCase();
           if (t0 !== ERC20_TRANSFER_TOPIC) continue;
@@ -315,7 +349,7 @@ async function queryHyperSyncAction(
           if (value === "0") continue;
           const blk = toNum(log.block_number);
           const contract = (log.address ?? "").toLowerCase();
-          rows.push({
+          tokenRows.push({
             blockNumber: String(blk),
             timeStamp: blockTs.get(blk) ?? "0",
             hash: log.transaction_hash ?? "",
@@ -327,9 +361,11 @@ async function queryHyperSyncAction(
             tokenDecimal: KNOWN_TOKEN_DECIMALS[contract] ?? "18",
           });
         }
-      } else {
+      }
+
+      if (action === "bridge") {
         for (const log of batch.logs ?? []) {
-          rows.push({
+          bridgeRows.push({
             address: (log.address ?? "").toLowerCase(),
             transactionHash: log.transaction_hash ?? "",
             data: log.data ?? "0x",
@@ -343,8 +379,9 @@ async function queryHyperSyncAction(
       typeof json.archive_height === "number" ? json.archive_height : 0;
 
     if (
-      (action === "txlist" && rows.length >= MAX_TX_ROWS) ||
-      (action === "tokentx" && rows.length >= MAX_TOKEN_ROWS)
+      ((action === "history" || action === "txlist") &&
+        txRows.length >= MAX_TX_ROWS) ||
+      (action === "tokentx" && tokenRows.length >= MAX_TOKEN_ROWS)
     ) {
       break;
     }
@@ -354,7 +391,10 @@ async function queryHyperSyncAction(
     fromBlock = nextBlock;
   }
 
-  return rows;
+  if (action === "history") return { normal: txRows, tokens: tokenRows };
+  if (action === "txlist") return txRows;
+  if (action === "tokentx") return tokenRows;
+  return bridgeRows;
 }
 
 export async function GET(req: NextRequest) {
@@ -378,24 +418,27 @@ export async function GET(req: NextRequest) {
   const tried: string[] = [];
   const hypersyncToken = process.env.HYPERSYNC_API_TOKEN?.trim();
 
-  // 1. Primary free backend: Envio HyperSync (txlist, tokentx, bridge).
+  // 1. Primary free backend: Envio HyperSync (history, txlist, tokentx, bridge).
   if (
     hypersyncToken &&
-    (action === "txlist" || action === "tokentx" || action === "bridge")
+    (action === "history" ||
+      action === "txlist" ||
+      action === "tokentx" ||
+      action === "bridge")
   ) {
-    const hsRows = await queryHyperSyncAction(
+    const hsResult = await queryHyperSyncAction(
       action,
       address,
       hypersyncToken,
       tried
     );
-    if (hsRows !== null) {
+    if (hsResult !== null) {
       return NextResponse.json(
-        { status: "1", message: "OK", result: hsRows },
+        { status: "1", message: "OK", result: hsResult },
         {
           headers: {
             "Cache-Control":
-              "public, s-maxage=300, stale-while-revalidate=1800",
+              "public, s-maxage=900, stale-while-revalidate=3600",
             "x-scan-upstream": "hypersync",
             "x-scan-tried": [...tried, "hypersync:ok"].join(","),
           },
@@ -404,10 +447,10 @@ export async function GET(req: NextRequest) {
     }
   }
 
-  // `bridge` is HyperSync-only; don't forward it to Etherscan/Blockscout.
-  if (action === "bridge") {
+  // `history` and `bridge` are HyperSync-only; don't forward to Blockscout.
+  if (action === "history" || action === "bridge") {
     return NextResponse.json(
-      { status: "0", message: "Bridge index unavailable", result: null },
+      { status: "0", message: "History index unavailable", result: null },
       {
         status: 503,
         headers: { "x-scan-tried": tried.join(",") || "no-hypersync-token" },

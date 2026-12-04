@@ -1,4 +1,4 @@
-import { getEthBalance, getNormalTxs, getTokenTxs } from "./basescan";
+import { getEthBalance, getWalletHistory } from "./basescan";
 import { lookupBaseName } from "./basenames";
 import { getCanonicalBridge } from "./bridge";
 import { getEarlyUserNfts } from "./nft";
@@ -28,16 +28,16 @@ function weiToEth(wei: bigint): number {
 export async function analyzeAddress(address: string): Promise<ActivityStats> {
   const lower = address.toLowerCase();
 
-  const [normal, tokens, balance, prices, name, canonicalBridge, nfts] =
+  const [history, balance, prices, name, canonicalBridge, nfts] =
     await Promise.all([
-      getNormalTxs(address),
-      getTokenTxs(address),
+      getWalletHistory(address),
       getEthBalance(address),
       getPrices(),
       lookupBaseName(address),
       getCanonicalBridge(address),
       getEarlyUserNfts(address),
     ]);
+  const { normal, tokens } = history;
   const ethPrice = prices.eth;
 
   const months = new Set<string>();
