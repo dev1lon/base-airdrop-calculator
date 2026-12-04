@@ -64,11 +64,11 @@ const FORWARDED_PARAMS = [
 ];
 
 const UPSTREAM_TIMEOUT_MS = 5_000;
-const HYPERSYNC_REQ_TIMEOUT_MS = 9_000;
+const HYPERSYNC_REQ_TIMEOUT_MS = 15_000;
 const UPSTREAM_ATTEMPTS = 2;
 const RETRY_DELAY_MS = 350;
 const TOTAL_BUDGET_MS = 8_000;
-const HYPERSYNC_BUDGET_MS = 12_000;
+const HYPERSYNC_BUDGET_MS = 18_000;
 const MAX_HYPERSYNC_PAGES = 15;
 const MAX_TX_ROWS = 2_500;
 const MAX_TOKEN_ROWS = 1_500;
@@ -193,22 +193,15 @@ async function queryHyperSyncAction(
         max_num_transactions: MAX_TX_ROWS,
       };
     } else if (action === "tokentx") {
-      // Query only outgoing transfers from the user (for aggValueUsd + months)
-      // and incoming ERC-20 deposits from L2StandardBridge (for bridgedUsd).
-      // Skipping generic incoming transfers avoids spam NFTs/airdrops crowding
-      // out real history and keeps HyperSync bloom-filter lookups sub-second.
+      // Match the user's outgoing transactions and join their emitted logs
+      // (`JoinAll`), then keep ERC-20 Transfers in JS. Scanning the `logs`
+      // table directly for the universal Transfer topic0 across 65M Base
+      // blocks takes >10s, whereas joining from `transactions.from` finishes
+      // in ~1–4s with zero incoming spam NFTs.
       body = {
         from_block: fromBlock,
-        logs: [
-          { topics: [[ERC20_TRANSFER_TOPIC], [addrTopic]] },
-          {
-            topics: [
-              [ERC20_TRANSFER_TOPIC],
-              [toTopicAddr(L2_STANDARD_BRIDGE)],
-              [addrTopic],
-            ],
-          },
-        ],
+        transactions: [{ from: [lower] }],
+        join_mode: "JoinAll",
         field_selection: {
           block: ["number", "timestamp"],
           log: [
@@ -221,7 +214,7 @@ async function queryHyperSyncAction(
             "data",
           ],
         },
-        max_num_logs: MAX_TOKEN_ROWS,
+        max_num_transactions: 1_500,
       };
     } else {
       body = {
@@ -309,17 +302,26 @@ async function queryHyperSyncAction(
         }
       } else if (action === "tokentx") {
         for (const log of batch.logs ?? []) {
-          const blk = toNum(log.block_number);
-          const contract = (log.address ?? "").toLowerCase();
+          const t0 = (log.topic0 ?? log.topics?.[0] ?? "").toLowerCase();
+          if (t0 !== ERC20_TRANSFER_TOPIC) continue;
           const t1 = log.topic1 ?? log.topics?.[1];
           const t2 = log.topic2 ?? log.topics?.[2];
+          const from = topicToAddr(t1);
+          const to = topicToAddr(t2);
+          if (from !== lower && !(from === L2_STANDARD_BRIDGE && to === lower)) {
+            continue;
+          }
+          const value = parseLogWord(log.data);
+          if (value === "0") continue;
+          const blk = toNum(log.block_number);
+          const contract = (log.address ?? "").toLowerCase();
           rows.push({
             blockNumber: String(blk),
             timeStamp: blockTs.get(blk) ?? "0",
             hash: log.transaction_hash ?? "",
-            from: topicToAddr(t1),
-            to: topicToAddr(t2),
-            value: parseLogWord(log.data),
+            from,
+            to,
+            value,
             contractAddress: contract,
             tokenSymbol: "",
             tokenDecimal: KNOWN_TOKEN_DECIMALS[contract] ?? "18",
