@@ -65,16 +65,48 @@ const FORWARDED_PARAMS = [
 ];
 
 const UPSTREAM_TIMEOUT_MS = 5_000;
-const HYPERSYNC_REQ_TIMEOUT_MS = 12_000;
+const HYPERSYNC_REQ_TIMEOUT_MS = 10_000;
+const ALCHEMY_TIMEOUT_MS = 8_000;
 const UPSTREAM_ATTEMPTS = 2;
 const RETRY_DELAY_MS = 350;
 const TOTAL_BUDGET_MS = 8_000;
-const HYPERSYNC_BUDGET_MS = 14_000;
+const HYPERSYNC_BUDGET_MS = 12_000;
 // Keep page count tight so one mega-whale wallet never exhausts the free
 // 60-second HyperSync fair-use window (scoring maxes out at 100 txs / 9 months).
 const MAX_HYPERSYNC_PAGES = 4;
 const MAX_TX_ROWS = 1_000;
 const MAX_TOKEN_ROWS = 1_000;
+
+let hsKeyCursor = 0;
+let alchemyKeyCursor = 0;
+
+function parseEnvList(...names: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const name of names) {
+    const raw = process.env[name];
+    if (!raw) continue;
+    for (const part of raw.split(/[\s,;]+/)) {
+      const v = part.trim();
+      if (v && !seen.has(v)) {
+        seen.add(v);
+        out.push(v);
+      }
+    }
+  }
+  return out;
+}
+
+function rotate<T>(items: T[], cursor: number): T[] {
+  if (items.length <= 1) return items;
+  const start = cursor % items.length;
+  return [...items.slice(start), ...items.slice(0, start)];
+}
+
+function toAlchemyUrl(keyOrUrl: string): string {
+  if (/^https?:\/\//i.test(keyOrUrl)) return keyOrUrl;
+  return `https://base-mainnet.g.alchemy.com/v2/${keyOrUrl}`;
+}
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -169,7 +201,8 @@ async function queryHyperSyncAction(
   action: "history" | "txlist" | "tokentx" | "bridge",
   address: string,
   token: string,
-  tried: string[]
+  tried: string[],
+  allowRetry429: boolean
 ): Promise<unknown | null> {
   const lower = address.toLowerCase();
   const addrTopic = toTopicAddr(lower);
@@ -189,12 +222,13 @@ async function queryHyperSyncAction(
 
     let body: Record<string, unknown>;
     if (action === "history") {
-      // Single combined pass: fetches normal transactions AND joined ERC-20
-      // Transfer logs emitted by those transactions in ONE HyperSync query,
-      // cutting rate-limit usage in half vs separate txlist + tokentx calls.
+      // Single combined pass: fetches the user's outgoing transactions AND
+      // joined ERC-20 Transfer logs in ONE HyperSync query. Filtering only
+      // `from: [lower]` skips incoming spam transfers, speeding up queries
+      // 2-5x and preserving the free 60-second HyperSync fair-use budget.
       body = {
         from_block: fromBlock,
-        transactions: [{ from: [lower] }, { to: [lower] }],
+        transactions: [{ from: [lower] }],
         join_mode: "JoinAll",
         field_selection: {
           block: ["number", "timestamp"],
@@ -214,7 +248,7 @@ async function queryHyperSyncAction(
     } else if (action === "txlist") {
       body = {
         from_block: fromBlock,
-        transactions: [{ from: [lower] }, { to: [lower] }],
+        transactions: [{ from: [lower] }],
         field_selection: {
           block: ["number", "timestamp"],
           transaction: ["block_number", "hash", "from", "to", "value", "input"],
@@ -280,7 +314,7 @@ async function queryHyperSyncAction(
       return null;
     }
 
-    if (res.status === 429 && !retried429 && remainingMs > 3_000) {
+    if (res.status === 429 && allowRetry429 && !retried429 && remainingMs > 3_000) {
       retried429 = true;
       tried.push("hypersync:429-retry");
       await sleep(1_500);
@@ -397,6 +431,207 @@ async function queryHyperSyncAction(
   return bridgeRows;
 }
 
+type AlchemyTransfer = {
+  blockNum?: string;
+  hash?: string;
+  from?: string;
+  to?: string | null;
+  value?: number | null;
+  asset?: string | null;
+  category?: string;
+  rawContract?: {
+    value?: string | null;
+    address?: string | null;
+    decimal?: string | null;
+  };
+  metadata?: {
+    blockTimestamp?: string;
+  };
+};
+
+async function fetchAlchemyTransfers(
+  url: string,
+  params: Record<string, unknown>,
+  tried: string[]
+): Promise<AlchemyTransfer[] | null> {
+  try {
+    const res = await fetchUpstream(url, ALCHEMY_TIMEOUT_MS, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "alchemy_getAssetTransfers",
+        params: [params],
+      }),
+    });
+    if (!res.ok) {
+      tried.push(`alchemy:${res.status}`);
+      return null;
+    }
+    const json = (await res.json()) as {
+      result?: { transfers?: AlchemyTransfer[] };
+      error?: { message?: string };
+    };
+    if (json.error || !json.result) {
+      tried.push(`alchemy:err`);
+      return null;
+    }
+    return json.result.transfers ?? [];
+  } catch {
+    tried.push("alchemy:timeout");
+    return null;
+  }
+}
+
+function isoToUnixSec(iso: string | undefined): string {
+  if (!iso) return "0";
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? String(Math.floor(ms / 1000)) : "0";
+}
+
+function ethFloatToWeiDec(val: number | null | undefined): string {
+  if (typeof val !== "number" || !Number.isFinite(val) || val <= 0) return "0";
+  return BigInt(Math.round(val * 1e9)) * 1_000_000_000n + "";
+}
+
+async function queryAlchemyHistory(
+  address: string,
+  alchemyUrl: string,
+  tried: string[]
+): Promise<{ normal: unknown[]; tokens: unknown[] } | null> {
+  const lower = address.toLowerCase();
+  const [outgoing, bridgedErc20] = await Promise.all([
+    fetchAlchemyTransfers(
+      alchemyUrl,
+      {
+        fromBlock: "0x0",
+        toBlock: "latest",
+        fromAddress: lower,
+        category: ["external", "erc20", "erc721", "erc1155"],
+        excludeZeroValue: false,
+        withMetadata: true,
+        order: "desc",
+        maxCount: "0x3e8",
+      },
+      tried
+    ),
+    fetchAlchemyTransfers(
+      alchemyUrl,
+      {
+        fromBlock: "0x0",
+        toBlock: "latest",
+        fromAddress: L2_STANDARD_BRIDGE,
+        toAddress: lower,
+        category: ["erc20"],
+        excludeZeroValue: true,
+        withMetadata: true,
+        order: "desc",
+        maxCount: "0xc8",
+      },
+      tried
+    ),
+  ]);
+
+  if (!outgoing) return null;
+
+  const txByHash = new Map<
+    string,
+    {
+      blockNumber: string;
+      timeStamp: string;
+      hash: string;
+      from: string;
+      to: string;
+      value: string;
+      gasUsed: string;
+      isError: string;
+      txreceipt_status: string;
+      contractAddress: string;
+      input: string;
+    }
+  >();
+  const tokens: unknown[] = [];
+
+  for (const t of outgoing) {
+    const hash = (t.hash ?? "").toLowerCase();
+    const blk = String(toNum(t.blockNum));
+    const ts = isoToUnixSec(t.metadata?.blockTimestamp);
+    const cat = t.category ?? "";
+    const toAddr = (t.to ?? "").toLowerCase();
+    const contractAddr = (t.rawContract?.address ?? "").toLowerCase();
+
+    if (cat === "erc20") {
+      const decRaw = t.rawContract?.decimal;
+      const dec = decRaw
+        ? String(toNum(decRaw))
+        : (KNOWN_TOKEN_DECIMALS[contractAddr] ?? "18");
+      tokens.push({
+        blockNumber: blk,
+        timeStamp: ts,
+        hash,
+        from: lower,
+        to: toAddr,
+        value: toDecString(t.rawContract?.value),
+        contractAddress: contractAddr,
+        tokenSymbol: t.asset ?? "",
+        tokenDecimal: dec,
+      });
+    }
+
+    if (!hash) continue;
+    const isExt = cat === "external";
+    const weiVal = isExt
+      ? t.rawContract?.value
+        ? toDecString(t.rawContract.value)
+        : ethFloatToWeiDec(t.value)
+      : "0";
+    // Treat token/NFT transfers and 0-ETH calls as contract interactions so
+    // `contractCount` reflects smart-contract usage accurately.
+    const isContractCall = !isExt || weiVal === "0";
+    const existing = txByHash.get(hash);
+    if (!existing) {
+      txByHash.set(hash, {
+        blockNumber: blk,
+        timeStamp: ts,
+        hash,
+        from: lower,
+        to: isExt ? toAddr : contractAddr || toAddr,
+        value: weiVal,
+        gasUsed: "0",
+        isError: "0",
+        txreceipt_status: "1",
+        contractAddress: "",
+        input: isContractCall ? "0x01" : "0x",
+      });
+    } else {
+      if (isExt && weiVal !== "0") existing.value = weiVal;
+      if (isContractCall) existing.input = "0x01";
+    }
+  }
+
+  for (const t of bridgedErc20 ?? []) {
+    const contractAddr = (t.rawContract?.address ?? "").toLowerCase();
+    const decRaw = t.rawContract?.decimal;
+    const dec = decRaw
+      ? String(toNum(decRaw))
+      : (KNOWN_TOKEN_DECIMALS[contractAddr] ?? "18");
+    tokens.push({
+      blockNumber: String(toNum(t.blockNum)),
+      timeStamp: isoToUnixSec(t.metadata?.blockTimestamp),
+      hash: (t.hash ?? "").toLowerCase(),
+      from: L2_STANDARD_BRIDGE,
+      to: lower,
+      value: toDecString(t.rawContract?.value),
+      contractAddress: contractAddr,
+      tokenSymbol: t.asset ?? "",
+      tokenDecimal: dec,
+    });
+  }
+
+  return { normal: Array.from(txByHash.values()), tokens };
+}
+
 export async function GET(req: NextRequest) {
   const params = req.nextUrl.searchParams;
   const action = params.get("action") ?? "";
@@ -416,44 +651,89 @@ export async function GET(req: NextRequest) {
   }
 
   const tried: string[] = [];
-  const hypersyncToken = process.env.HYPERSYNC_API_TOKEN?.trim();
+  const hypersyncTokens = rotate(
+    parseEnvList("HYPERSYNC_API_TOKENS", "HYPERSYNC_API_TOKEN"),
+    hsKeyCursor++
+  );
+  const alchemyUrls = rotate(
+    parseEnvList("ALCHEMY_API_KEYS", "ALCHEMY_API_KEY").map(toAlchemyUrl),
+    alchemyKeyCursor++
+  );
 
-  // 1. Primary free backend: Envio HyperSync (history, txlist, tokentx, bridge).
+  // 1. Primary free backend: Envio HyperSync (rotates across token pool).
   if (
-    hypersyncToken &&
+    hypersyncTokens.length > 0 &&
     (action === "history" ||
       action === "txlist" ||
       action === "tokentx" ||
       action === "bridge")
   ) {
-    const hsResult = await queryHyperSyncAction(
-      action,
-      address,
-      hypersyncToken,
-      tried
-    );
-    if (hsResult !== null) {
-      return NextResponse.json(
-        { status: "1", message: "OK", result: hsResult },
-        {
-          headers: {
-            "Cache-Control":
-              "public, s-maxage=900, stale-while-revalidate=3600",
-            "x-scan-upstream": "hypersync",
-            "x-scan-tried": [...tried, "hypersync:ok"].join(","),
-          },
-        }
+    const hasFallback = alchemyUrls.length > 0 && action !== "bridge";
+    for (let i = 0; i < hypersyncTokens.length; i++) {
+      const token = hypersyncTokens[i];
+      const isLast = i === hypersyncTokens.length - 1 && !hasFallback;
+      const hsResult = await queryHyperSyncAction(
+        action,
+        address,
+        token,
+        tried,
+        isLast
       );
+      if (hsResult !== null) {
+        return NextResponse.json(
+          { status: "1", message: "OK", result: hsResult },
+          {
+            headers: {
+              "Cache-Control":
+                "public, s-maxage=3600, stale-while-revalidate=7200",
+              "x-scan-upstream": "hypersync",
+              "x-scan-tried": [...tried, "hypersync:ok"].join(","),
+            },
+          }
+        );
+      }
     }
   }
 
-  // `history` and `bridge` are HyperSync-only; don't forward to Blockscout.
+  // 2. Second free backend: Alchemy Base (`alchemy_getAssetTransfers`, 30M
+  //    CU/mo free per key). Activates automatically on HyperSync 429/outage.
+  if (
+    alchemyUrls.length > 0 &&
+    (action === "history" || action === "txlist" || action === "tokentx")
+  ) {
+    for (const alchemyUrl of alchemyUrls) {
+      const alch = await queryAlchemyHistory(address, alchemyUrl, tried);
+      if (alch !== null) {
+        const result =
+          action === "history"
+            ? alch
+            : action === "txlist"
+              ? alch.normal
+              : alch.tokens;
+        return NextResponse.json(
+          { status: "1", message: "OK", result },
+          {
+            headers: {
+              "Cache-Control":
+                "public, s-maxage=3600, stale-while-revalidate=7200",
+              "x-scan-upstream": "alchemy",
+              "x-scan-tried": [...tried, "alchemy:ok"].join(","),
+            },
+          }
+        );
+      }
+    }
+  }
+
+  // `history` and `bridge` are HyperSync/Alchemy-only; don't forward to Blockscout.
   if (action === "history" || action === "bridge") {
     return NextResponse.json(
       { status: "0", message: "History index unavailable", result: null },
       {
         status: 503,
-        headers: { "x-scan-tried": tried.join(",") || "no-hypersync-token" },
+        headers: {
+          "x-scan-tried": tried.join(",") || "no-index-keys",
+        },
       }
     );
   }
