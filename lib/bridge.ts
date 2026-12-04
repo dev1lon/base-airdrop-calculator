@@ -43,7 +43,7 @@ function parseHexWord(hex: string | undefined): bigint {
   }
 }
 
-type LogEntry = { data?: string; transactionHash?: string };
+type LogEntry = { address?: string; data?: string; transactionHash?: string };
 
 export type BridgeResult = { hasBridged: boolean; ethWei: bigint };
 
@@ -147,11 +147,31 @@ async function getCanonicalBridgeHyperSync(
     const json = (await res.json()) as { status?: string; result?: LogEntry[] };
     if (json.status !== "1" || !Array.isArray(json.result)) return null;
 
+    const seenTx = new Set<string>();
     let ethWei = 0n;
+    let hasBridged = false;
+    const l1Lower = L1_STANDARD_BRIDGE.toLowerCase();
+
     for (const log of json.result) {
-      ethWei += parseHexWord(log.data?.slice(2, 66));
+      if (log.address?.toLowerCase() !== l1Lower) continue;
+      const amount = parseHexWord(log.data?.slice(2, 66));
+      if (log.transactionHash) seenTx.add(log.transactionHash.toLowerCase());
+      if (amount > 0n) {
+        hasBridged = true;
+        ethWei += amount;
+      }
     }
-    return { hasBridged: json.result.length > 0, ethWei };
+    for (const log of json.result) {
+      if (log.address?.toLowerCase() === l1Lower) continue;
+      const txHash = log.transactionHash?.toLowerCase();
+      if (txHash && seenTx.has(txHash)) continue;
+      const mint = parseHexWord(log.data?.slice(130, 194));
+      if (mint > 0n) {
+        hasBridged = true;
+        ethWei += mint;
+      }
+    }
+    return { hasBridged, ethWei };
   } catch {
     return null;
   } finally {

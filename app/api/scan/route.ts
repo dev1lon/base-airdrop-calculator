@@ -11,6 +11,7 @@ import { NextRequest, NextResponse } from "next/server";
 //     ~300–500 ms. Results are cached at the Vercel CDN for 5 minutes.
 
 const HYPERSYNC_BASE_URL = "https://base.hypersync.xyz/query";
+const HYPERSYNC_ETH_URL = "https://eth.hypersync.xyz/query";
 const ETHERSCAN_V2 = "https://api.etherscan.io/v2/api";
 const BASE_CHAIN_ID = "8453";
 const BLOCKSCOUT = "https://base.blockscout.com/api";
@@ -20,20 +21,32 @@ const BLOCKSCOUT_PRO = "https://api.blockscout.com/v2/api";
 const ERC20_TRANSFER_TOPIC =
   "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 
-// Official Base L2StandardBridge ETH deposit finalization event (fallback for
-// lib/bridge.ts if Routescan L1 is rate-limited).
-const L2_STANDARD_BRIDGE = "0x4200000000000000000000000000000000000010";
-const ETH_BRIDGE_FINALIZED_TOPIC =
-  "0x31b2166ff604fc5672ea5df08a78081d2bc6d746cadce880747f3643d819e83d";
+// Official Base L1 bridge contracts on Ethereum mainnet (from Base L1 genesis).
+const BASE_L1_GENESIS_BLOCK = 17481768;
+const L1_STANDARD_BRIDGE = "0x3154cf16ccdb4c6d922629664174b904d80f2c35";
+const OPTIMISM_PORTAL = "0x49048044d57e1c92a77f79988d21fa8faf74e97e";
+const ETH_BRIDGE_INITIATED_TOPIC =
+  "0x2849b43074093a05396b6f2a937dee8565b15a48a7b3d4bffb732a5017380af5";
+const TRANSACTION_DEPOSITED_TOPIC =
+  "0xb3813568d9991fc951961fcb4c784893574240a28925604d09fc577c55bb7c32";
 
-// Exact decimals for the valued tokens in lib/pricing.ts (all other ERC-20s
-// are valued at $0 and only contribute timestamps, so default "18" is safe).
+// Valued tokens from lib/pricing.ts with exact decimals. Filtering HyperSync
+// logs to these contracts avoids ERC-721 / spam-airdrop Transfer logs (which
+// share the same Transfer topic0) crowding out real USDC/WETH history.
 const KNOWN_TOKEN_DECIMALS: Record<string, string> = {
   "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913": "6", // USDC
   "0xd9aaec86b65d86f6a7b5b1b0c42ffa531710b6ca": "6", // USDbC
   "0xfde4c96c8593536e31f229ea8f37b2ada2699bb2": "6", // USDT
+  "0x50c5725949a6f0c72e6c4a641f24049a917db0cb": "18", // DAI
+  "0x9e1028f5f1d5ede59748ffcee5532509976840e0": "18", // crvUSD
+  "0x4200000000000000000000000000000000000006": "18", // WETH
+  "0x2ae3f1ec7f1f5012cfeab0185bfc7aa3cf0dec22": "18", // cbETH
+  "0xc1cba3fcea344f92d9239c08c0568f6f2f0ee452": "18", // wstETH
+  "0x04c0599ae5a44757c0af6f9ec3b93da8976c150a": "18", // weETH
+  "0x2416092f143378750bb29b79ed961ab195cceea5": "18", // ezETH
   "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf": "8", // cbBTC
 };
+const VALUED_TOKEN_ADDRESSES = Object.keys(KNOWN_TOKEN_DECIMALS);
 
 const ALLOWED_ACTIONS = new Set([
   "txlist",
@@ -163,7 +176,8 @@ async function queryHyperSyncAction(
   const addrTopic = toTopicAddr(lower);
 
   const startedAt = Date.now();
-  let fromBlock = 0;
+  let fromBlock = action === "bridge" ? BASE_L1_GENESIS_BLOCK : 0;
+  const endpoint = action === "bridge" ? HYPERSYNC_ETH_URL : HYPERSYNC_BASE_URL;
   const blockTs = new Map<number, string>();
   const rows: unknown[] = [];
 
@@ -186,8 +200,14 @@ async function queryHyperSyncAction(
       body = {
         from_block: fromBlock,
         logs: [
-          { topics: [[ERC20_TRANSFER_TOPIC], [addrTopic]] },
-          { topics: [[ERC20_TRANSFER_TOPIC], [], [addrTopic]] },
+          {
+            address: VALUED_TOKEN_ADDRESSES,
+            topics: [[ERC20_TRANSFER_TOPIC], [addrTopic]],
+          },
+          {
+            address: VALUED_TOKEN_ADDRESSES,
+            topics: [[ERC20_TRANSFER_TOPIC], [], [addrTopic]],
+          },
         ],
         field_selection: {
           block: ["number", "timestamp"],
@@ -208,12 +228,16 @@ async function queryHyperSyncAction(
         from_block: fromBlock,
         logs: [
           {
-            address: [L2_STANDARD_BRIDGE],
-            topics: [[ETH_BRIDGE_FINALIZED_TOPIC], [], [addrTopic]],
+            address: [L1_STANDARD_BRIDGE],
+            topics: [[ETH_BRIDGE_INITIATED_TOPIC], [], [addrTopic]],
+          },
+          {
+            address: [OPTIMISM_PORTAL],
+            topics: [[TRANSACTION_DEPOSITED_TOPIC], [], [addrTopic]],
           },
         ],
         field_selection: {
-          log: ["transaction_hash", "data"],
+          log: ["address", "transaction_hash", "data"],
         },
         max_num_logs: 500,
       };
@@ -222,7 +246,7 @@ async function queryHyperSyncAction(
     let res: Response;
     try {
       res = await fetchUpstream(
-        HYPERSYNC_BASE_URL,
+        endpoint,
         Math.min(UPSTREAM_TIMEOUT_MS, remainingMs),
         {
           method: "POST",
@@ -304,6 +328,7 @@ async function queryHyperSyncAction(
       } else {
         for (const log of batch.logs ?? []) {
           rows.push({
+            address: (log.address ?? "").toLowerCase(),
             transactionHash: log.transaction_hash ?? "",
             data: log.data ?? "0x",
           });
